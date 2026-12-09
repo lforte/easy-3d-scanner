@@ -7,20 +7,37 @@ struct CaptureContainerView: View {
     let onFinish: (ScanProject?) -> Void
 
     @State private var trueDepthChoice: TrueDepthChoice?
+    @State private var matChoice: MatChoice?
+    @AppStorage("matSize") private var matSize: ScanMat.Size = .a4
     private let caps = DeviceCapabilities.current
 
     enum TrueDepthChoice { case face, head }
+    enum MatChoice { case withMat, withoutMat }
 
     var body: some View {
         switch project.mode {
         case .photogrammetry:
-            if caps.supportsGuidedCapture {
-                GuidedCaptureView(project: project, onFinish: onFinish)
-            } else {
-                PhotoCaptureView(project: project, style: .orbit, onFinish: onFinish)
+            switch matChoice {
+            case .withMat:
+                MatCaptureView(project: project, style: .orbit, mat: ScanMat(size: matSize), onFinish: onFinish)
+            case .withoutMat:
+                if caps.supportsGuidedCapture {
+                    GuidedCaptureView(project: project, onFinish: onFinish)
+                } else {
+                    PhotoCaptureView(project: project, style: .orbit, onFinish: onFinish)
+                }
+            case nil:
+                matMenu
             }
         case .turntable:
-            PhotoCaptureView(project: project, style: .turntable, onFinish: onFinish)
+            switch matChoice {
+            case .withMat:
+                MatCaptureView(project: project, style: .turntable, mat: ScanMat(size: matSize), onFinish: onFinish)
+            case .withoutMat:
+                PhotoCaptureView(project: project, style: .turntable, onFinish: onFinish)
+            case nil:
+                matMenu
+            }
         case .lidar:
             LiDARScanView(project: project, onFinish: onFinish)
         case .trueDepth:
@@ -28,6 +45,56 @@ struct CaptureContainerView: View {
             case .face: FaceScanView(project: project, onFinish: onFinish)
             case .head: PhotoCaptureView(project: project, style: .trueDepth, onFinish: onFinish)
             case nil: trueDepthMenu
+            }
+        }
+    }
+
+    /// Pergunta se a captura será feita sobre o Tapete Easy3D.
+    private var matMenu: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        matChoice = .withMat
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading) {
+                                Text("Com o Tapete Easy3D (recomendado)").font(.headline)
+                                Text(project.mode == .turntable
+                                     ? "Coloque o objeto sobre o tapete impresso e gire os dois juntos. O app detecta a volta completa, dá escala real e remove o piso."
+                                     : "Coloque o objeto sobre o tapete impresso. O app mostra os ângulos que faltam, fotografa sozinho, dá escala real e remove o piso.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: { Image(systemName: "circle.circle") }
+                    }
+                    Picker("Tamanho do tapete", selection: $matSize) {
+                        ForEach(ScanMat.Size.allCases) { Text($0.title).tag($0) }
+                    }
+                    MatPrintLink(size: matSize)
+                } footer: {
+                    Text("Ainda não imprimiu? Use o botão acima e imprima em tamanho real (100%).")
+                }
+                Section {
+                    Button {
+                        matChoice = .withoutMat
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading) {
+                                Text("Sem tapete").font(.headline)
+                                Text(project.mode == .photogrammetry && caps.supportsGuidedCapture
+                                     ? "Captura guiada da Apple (Object Capture)."
+                                     : "Fotos por intervalo; o objeto é separado do fundo com IA.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: { Image(systemName: "camera") }
+                    }
+                }
+            }
+            .navigationTitle(project.mode.title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancelar") { onFinish(nil) }
+                }
             }
         }
     }

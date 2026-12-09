@@ -149,7 +149,10 @@ private struct JobDetailView: View {
         guard let url = job.outputURL else { return }
         let dir = job.folder
         if let loaded = try? await Task.detached(priority: .userInitiated, operation: {
-            try MeshLoader.load(url: url, textureDirectory: dir)
+            let mesh = try MeshLoader.load(url: url, textureDirectory: dir)
+            // Capturado com o tapete: escala real, Y para cima e tapete/piso removidos
+            if let alignment = MatAlignment.load(forModel: url) { return mesh.aligned(by: alignment) }
+            return mesh
         }).value {
             mesh = loaded
             scene = ScanMeshScene.makeScene(for: loaded)

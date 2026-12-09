@@ -112,6 +112,7 @@ final class StudioServer {
                         let header = try msg.decode(LinkImageHeader.self)
                         let safeName = URL(fileURLWithPath: header.fileName).lastPathComponent
                         try msg.payload.write(to: job.imagesFolder.appendingPathComponent(safeName))
+                        guard !safeName.hasSuffix(".mat.json") else { break } // dados do tapete não contam como foto
                         job.receivedImages += 1
                         job.fraction = Double(job.receivedImages) / Double(max(1, job.expectedImages))
                     case .jobEnd:
@@ -148,6 +149,9 @@ final class StudioServer {
         for url in PhotogrammetryEngine.imageURLs(in: folder) {
             try? FileManager.default.copyItem(at: url, to: job.imagesFolder.appendingPathComponent(url.lastPathComponent))
         }
+        for url in MatFrameInfo.sidecars(in: folder) {
+            try? FileManager.default.copyItem(at: url, to: job.imagesFolder.appendingPathComponent(url.lastPathComponent))
+        }
         if accessing { folder.stopAccessingSecurityScopedResource() }
         job.receivedImages = PhotogrammetryEngine.imageURLs(in: job.imagesFolder).count
         Task { await run(job, reportingTo: nil) }
@@ -178,7 +182,8 @@ final class StudioServer {
             job.fraction = 1
             if let link, let url = job.outputURL {
                 job.stage = "Enviando modelo ao aparelho"
-                try await link.send(LinkMessage(.result, LinkResult(jobID: job.id, fileName: url.lastPathComponent),
+                try await link.send(LinkMessage(.result, LinkResult(jobID: job.id, fileName: url.lastPathComponent,
+                                                                           alignment: MatAlignment.load(forModel: url)),
                                                 payload: try Data(contentsOf: url)))
                 job.stage = "Concluído e enviado"
             }

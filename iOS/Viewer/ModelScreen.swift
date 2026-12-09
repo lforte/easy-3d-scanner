@@ -84,7 +84,10 @@ struct ModelScreen: View {
         let textureDir = library.modelFolder(for: project)
         do {
             let loaded = try await Task.detached(priority: .userInitiated) {
-                try MeshLoader.load(url: url, textureDirectory: textureDir)
+                let mesh = try MeshLoader.load(url: url, textureDirectory: textureDir)
+                // Capturado com o tapete: escala real, Y para cima e tapete/piso removidos
+                if let alignment = MatAlignment.load(forModel: url) { return mesh.aligned(by: alignment) }
+                return mesh
             }.value
             original = loaded
             update(loaded)

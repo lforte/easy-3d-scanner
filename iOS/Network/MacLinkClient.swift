@@ -82,6 +82,11 @@ final class MacLinkClient {
                         try await link.send(LinkMessage(.image, LinkImageHeader(jobID: jobID, index: i, fileName: url.lastPathComponent), payload: data))
                         continuation.yield(.progress(fraction: Double(i + 1) / Double(images.count), stage: "Enviando fotos para o Mac", remaining: nil))
                     }
+                    // Dados do tapete (pose de cada foto), se houver
+                    for (i, url) in MatFrameInfo.sidecars(in: imagesFolder).enumerated() {
+                        try await link.send(LinkMessage(.image, LinkImageHeader(jobID: jobID, index: images.count + i, fileName: url.lastPathComponent),
+                                                        payload: try Data(contentsOf: url)))
+                    }
                     try await link.send(LinkMessage(.jobEnd, LinkJobRef(jobID: jobID)))
 
                     while true {
@@ -93,6 +98,10 @@ final class MacLinkClient {
                             continuation.yield(.progress(fraction: p.fraction, stage: p.stage ?? "Processando no Mac", remaining: p.remaining))
                         case .result:
                             try msg.payload.write(to: outputURL)
+                            try? FileManager.default.removeItem(at: MatAlignment.url(forModel: outputURL))
+                            if let alignment = try msg.decode(LinkResult.self).alignment {
+                                try alignment.save(forModel: outputURL)
+                            }
                             continuation.yield(.completed(outputURL))
                             continuation.finish()
                             return

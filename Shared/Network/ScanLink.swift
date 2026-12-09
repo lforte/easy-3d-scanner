@@ -3,8 +3,9 @@ import Network
 
 /// "Scan Link": protocolo de comunicação entre o iPhone/iPad e o Easy 3D Scanner Studio (Mac).
 ///
-/// Por que não AirPlay? O AirPlay só transmite áudio/vídeo/espelhamento e não tem API para
-/// trocar arquivos entre apps. Usamos Bonjour (descoberta automática na rede local, a mesma
+/// Por que não AirPlay nem AirDrop? O AirPlay só transmite áudio/vídeo/espelhamento. O AirDrop não tem
+/// API para apps: só funciona pela folha de compartilhamento, com toques do usuário a cada envio, e
+/// não permite devolver o modelo pronto nem acompanhar o progresso. Usamos Bonjour (descoberta automática na rede local, a mesma
 /// tecnologia que o AirPlay usa por baixo) + TCP do Network.framework: zero configuração,
 /// o iPhone encontra o Mac sozinho na mesma rede Wi‑Fi.
 ///
@@ -64,6 +65,8 @@ nonisolated struct LinkProgress: Codable, Sendable {
 nonisolated struct LinkResult: Codable, Sendable {
     var jobID: UUID
     var fileName: String
+    /// Alinhamento ao tapete (escala real e piso), quando as fotos foram tiradas com o tapete.
+    var alignment: MatAlignment?
 }
 
 nonisolated struct LinkFailure: Codable, Sendable {
