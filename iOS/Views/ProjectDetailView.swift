@@ -1,0 +1,144 @@
+import SwiftUI
+
+/// Detalhe do projeto: processa as fotos (no aparelho ou no Mac), mostra o modelo e exporta.
+struct ProjectDetailView: View {
+    @Environment(ScanLibrary.self) private var library
+    @Environment(MacLinkClient.self) private var macLink
+    let projectID: UUID
+
+    @State private var job: Task<Void, Never>?
+    @State private var fraction: Double = 0
+    @State private var stage: String?
+    @State private var remaining: TimeInterval?
+    @State private var log: [String] = []
+    @State private var errorMessage: String?
+    @State private var highSensitivity = false
+    @State private var showMacLink = false
+
+    private var project: ScanProject? { library.projects.first { $0.id == projectID } }
+    private let caps = DeviceCapabilities.current
+
+    var body: some View {
+        Group {
+            if let project {
+                if project.hasModel, let url = library.modelURL(for: project) {
+                    ModelScreen(project: project, modelURL: url)
+                } else {
+                    processingPanel(project)
+                }
+            } else {
+                ContentUnavailableView("Projeto não encontrado", systemImage: "questionmark.folder")
+            }
+        }
+        .navigationTitle(project?.name ?? "")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { job?.cancel() }
+        .sheet(isPresented: $showMacLink) { MacLinkView() }
+    }
+
+    // MARK: - Processamento
+
+    private func processingPanel(_ project: ScanProject) -> some View {
+        Form {
+            Section {
+                Label("\(PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project)).count) fotos capturadas",
+                      systemImage: "photo.stack")
+                if project.mode == .turntable {
+                    Label("A IA vai separar o objeto do fundo em cada foto.", systemImage: "wand.and.stars")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Toggle("Objeto liso / pouca textura", isOn: $highSensitivity)
+            }
+
+            if job != nil {
+                Section("Reconstruindo") {
+                    if fraction >= 0 {
+                        ProgressView(value: fraction) { Text(stage ?? "Processando…") }
+                    } else {
+                        ProgressView { Text(stage ?? "Processando…") }
+                    }
+                    if let remaining, remaining > 0 {
+                        Text("Tempo restante: \(Duration.seconds(remaining).formatted(.units(allowed: [.minutes, .seconds])))")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button("Cancelar", role: .destructive) { job?.cancel(); job = nil }
+                }
+            } else {
+                Section("Gerar modelo 3D") {
+                    Button {
+                        start(project, remote: false)
+                    } label: {
+                        Label("Processar neste aparelho", systemImage: "iphone")
+                    }
+                    .disabled(!caps.supportsOnDeviceReconstruction)
+                    if !caps.supportsOnDeviceReconstruction {
+                        Text("Este aparelho não suporta reconstrução local (requer LiDAR). Use o Mac.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+
+                    if macLink.isConnected {
+                        Button {
+                            start(project, remote: true)
+                        } label: {
+                            Label("Processar no Mac (\(macLink.connectedName ?? ""))", systemImage: "desktopcomputer")
+                        }
+                    } else {
+                        Button {
+                            showMacLink = true
+                        } label: {
+                            Label("Conectar a um Mac…", systemImage: "macbook.and.iphone")
+                        }
+                    }
+                }
+            }
+
+            if !log.isEmpty {
+                Section("Mensagens") {
+                    ForEach(log.indices, id: \.self) { Text(log[$0]).font(.footnote) }
+                }
+            }
+            if let errorMessage {
+                Section { Text(errorMessage).foregroundStyle(.red) }
+            }
+        }
+    }
+
+    private func start(_ project: ScanProject, remote: Bool) {
+        errorMessage = nil
+        log.removeAll()
+        fraction = 0
+        stage = nil
+        let images = library.imagesFolder(for: project)
+        let output = library.modelFolder(for: project).appendingPathComponent("modelo.usdz")
+        try? FileManager.default.createDirectory(at: library.modelFolder(for: project), withIntermediateDirectories: true)
+        let request = ReconstructionRequest(mode: project.mode,
+                                            quality: remote ? .full : .reduced,
+                                            highFeatureSensitivity: highSensitivity)
+        let stream = remote
+            ? macLink.reconstructRemotely(name: project.name, imagesFolder: images, outputURL: output, request: request)
+            : PhotogrammetryEngine.reconstruct(imagesFolder: images, outputURL: output, request: request)
+
+        job = Task {
+            do {
+                for try await event in stream {
+                    switch event {
+                    case .progress(let f, let s, let r):
+                        if f >= 0 { fraction = f }
+                        if let s { stage = s }
+                        remaining = r
+                    case .message(let m):
+                        log.append(m)
+                    case .completed(let url):
+                        var p = project
+                        p.modelFile = url.lastPathComponent
+                        library.save(p)
+                    }
+                }
+            } catch is CancellationError {
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            job = nil
+        }
+    }
+}

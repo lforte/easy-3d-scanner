@@ -1,0 +1,50 @@
+import SwiftUI
+
+/// Tela para conectar o iPhone/iPad ao Easy 3D Scanner Studio no Mac.
+struct MacLinkView: View {
+    @Environment(MacLinkClient.self) private var macLink
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("Abra o **Easy 3D Scanner Studio** no Mac, na mesma rede Wi‑Fi. As fotos são enviadas ao Mac, que faz a reconstrução em qualidade máxima e devolve o modelo pronto.")
+                        .font(.callout)
+                    Label(macLink.status, systemImage: macLink.isConnected ? "checkmark.circle.fill" : "antenna.radiowaves.left.and.right")
+                        .foregroundStyle(macLink.isConnected ? .green : .secondary)
+                }
+                Section("Macs encontrados") {
+                    if macLink.discovered.isEmpty {
+                        HStack {
+                            ProgressView()
+                            Text("Procurando…").foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(macLink.discovered) { mac in
+                        Button {
+                            Task { await macLink.connect(to: mac) }
+                        } label: {
+                            HStack {
+                                Label(mac.name, systemImage: "desktopcomputer")
+                                Spacer()
+                                if macLink.connectedName == mac.name {
+                                    Image(systemName: "checkmark").foregroundStyle(.green)
+                                }
+                            }
+                        }
+                    }
+                }
+                if macLink.isConnected {
+                    Section {
+                        Button("Desconectar", role: .destructive) { macLink.disconnect() }
+                    }
+                }
+            }
+            .navigationTitle("Processar no Mac")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("OK") { dismiss() } }
+            }
+        }
+    }
+}
