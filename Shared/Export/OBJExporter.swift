@@ -6,7 +6,7 @@ nonisolated enum OBJExporter {
 
     static func make(_ mesh: ScanMesh, mtlName: String, textureName: String?,
                      options: ExportOptions) -> (obj: String, mtl: String) {
-        let s = options.scale
+        let s = options.scale * options.unitlessUnit.factor
         let colors = options.includeColors && mesh.hasColors
         let uvs = textureName != nil && mesh.hasUVs
         let normals = mesh.hasNormals
@@ -14,6 +14,7 @@ nonisolated enum OBJExporter {
         var o = String()
         o.reserveCapacity(mesh.positions.count * 60 + mesh.triangles.count * 30)
         o += "# Gerado pelo Easy 3D Scanner\n"
+        o += "# Unidade: \(options.unitlessUnit.symbol)\n"
         o += "mtllib \(mtlName)\n"
         o += "o \(MeshExporter.sanitized(mesh.name))\n"
 

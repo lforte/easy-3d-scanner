@@ -99,6 +99,7 @@ private struct JobDetailView: View {
     @State private var mesh: ScanMesh?
     @State private var scene: SCNScene?
     @State private var exportMessage: String?
+    @AppStorage("exportUnit") private var unit: LengthUnit = .meters
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,6 +128,11 @@ private struct JobDetailView: View {
                         .font(.caption.monospacedDigit())
                     Spacer()
                     if let exportMessage { Text(exportMessage).font(.caption).foregroundStyle(.secondary) }
+                    Picker("OBJ/PLY em", selection: $unit) {
+                        ForEach(LengthUnit.allCases) { Text($0.title).tag($0) }
+                    }
+                    .help("OBJ e PLY não guardam a unidade no arquivo. Milímetros para fatiadores; metros para Blender, Unity e AR.")
+                    .fixedSize()
                     Menu("Exportar") {
                         ForEach(ExportFormat.allCases) { format in
                             Button(format.displayName) { export(mesh, format: format) }
@@ -167,10 +173,11 @@ private struct JobDetailView: View {
         panel.prompt = "Exportar aqui"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         exportMessage = "Exportando…"
+        let options = ExportOptions(unitlessUnit: unit)
         Task {
             do {
                 let url = try await Task.detached(priority: .userInitiated) {
-                    try MeshExporter.export(mesh, format: format, to: dir)
+                    try MeshExporter.export(mesh, format: format, to: dir, options: options)
                 }.value
                 exportMessage = "Salvo: \(url.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([url])

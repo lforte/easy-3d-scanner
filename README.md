@@ -68,6 +68,9 @@ O Studio também processa pastas de fotos locais e exporta em todos os formatos.
 
 `OBJ` (+MTL+textura) · `FBX` binário 7.4 · `3DS` · `STL` binário (mm) · `3MF` (mm, cores por vértice) · `PLY` binário (malha ou nuvem de pontos)
 
+OBJ e PLY não guardam a unidade no arquivo, então o app deixa escolher: **metros** (Blender, Unity, AR)
+ou **milímetros** (fatiadores como Bambu Studio, PrusaSlicer e Cura).
+
 Todos os exportadores são escritos em Swift puro, sem SDKs de terceiros. Exportações com vários
 arquivos (OBJ, FBX/3DS com textura) são entregues também em `.zip`.
 

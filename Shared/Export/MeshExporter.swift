@@ -20,14 +20,17 @@ nonisolated enum ExportFormat: String, CaseIterable, Identifiable, Codable, Send
 
     var summary: String {
         switch self {
-        case .obj: return "Malha + textura (.mtl/.png). Compatível com quase tudo."
+        case .obj: return "Malha + textura (.mtl/.png). Compatível com quase tudo. Unidade à escolha."
         case .fbx: return "Para Blender, Maya, Unity, Unreal."
         case .threeDS: return "Formato legado; divide malhas acima de 65 mil vértices."
         case .stl: return "Somente geometria, em milímetros. Ideal para fatiadores."
         case .threeMF: return "Geometria + cores por vértice, em milímetros."
-        case .ply: return "Mantém cores por vértice; suporta nuvem de pontos."
+        case .ply: return "Mantém cores por vértice; suporta nuvem de pontos. Unidade à escolha."
         }
     }
+
+    /// Formatos sem unidade registrada no arquivo: usam `ExportOptions.unitlessUnit`.
+    var usesSelectableUnit: Bool { self == .obj || self == .ply }
 
     /// Indica se o formato exige faces (STL/3MF/3DS/FBX não guardam nuvem de pontos).
     var requiresTriangles: Bool {
@@ -38,10 +41,31 @@ nonisolated enum ExportFormat: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
+/// Unidade de comprimento gravada nos formatos que não guardam unidade no arquivo (OBJ e PLY).
+nonisolated enum LengthUnit: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Padrão de Blender, Unity, MeshLab e AR.
+    case meters
+    /// Padrão dos fatiadores de impressão 3D (Bambu Studio, PrusaSlicer, Cura).
+    case millimeters
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .meters: return "Metros (Blender, Unity, AR)"
+        case .millimeters: return "Milímetros (impressão 3D)"
+        }
+    }
+    var symbol: String { self == .meters ? "m" : "mm" }
+    /// Multiplicador a partir de metros (unidade interna da malha).
+    var factor: Float { self == .meters ? 1 : 1000 }
+}
+
 /// Opções comuns aos exportadores.
 nonisolated struct ExportOptions: Sendable {
     /// Fator de escala aplicado às posições (a malha está em metros).
     var scale: Float = 1
+    /// Unidade do OBJ e do PLY. STL e 3MF são sempre em milímetros; o FBX grava a própria unidade.
+    var unitlessUnit: LengthUnit = .meters
     /// Exporta cores por vértice quando disponíveis.
     var includeColors = true
     /// Exporta textura quando disponível.

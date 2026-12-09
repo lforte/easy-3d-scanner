@@ -117,12 +117,24 @@ struct ExportSheet: View {
     @State private var exporting: ExportFormat?
     @State private var exported: [ExportFormat: URL] = [:]
     @State private var errorMessage: String?
+    @AppStorage("exportUnit") private var unit: LengthUnit = .meters
 
     var body: some View {
         NavigationStack {
             List {
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red)
+                }
+                Section {
+                    Picker("Unidade do OBJ e do PLY", selection: $unit) {
+                        ForEach(LengthUnit.allCases) { Text($0.title).tag($0) }
+                    }
+                } footer: {
+                    Text("OBJ e PLY não guardam a unidade no arquivo. Use milímetros para fatiadores e metros para Blender, Unity e AR. STL e 3MF são sempre em milímetros.")
+                }
+                .onChange(of: unit) {
+                    // Arquivos já gerados ficaram na unidade antiga
+                    for f in ExportFormat.allCases where f.usesSelectableUnit { exported[f] = nil }
                 }
                 ForEach(ExportFormat.allCases) { format in
                     HStack {
@@ -155,10 +167,11 @@ struct ExportSheet: View {
         exporting = format
         errorMessage = nil
         let mesh = mesh, directory = directory
+        let options = ExportOptions(unitlessUnit: unit)
         Task {
             do {
                 let url = try await Task.detached(priority: .userInitiated) {
-                    try MeshExporter.export(mesh, format: format, to: directory)
+                    try MeshExporter.export(mesh, format: format, to: directory, options: options)
                 }.value
                 exported[format] = url
             } catch {

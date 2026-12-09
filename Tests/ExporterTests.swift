@@ -39,6 +39,22 @@ struct ExporterTests {
         #expect(mtl.contains("newmtl"))
     }
 
+    @Test func objAndPlyHonorMillimeters() throws {
+        let mm = ExportOptions(unitlessUnit: .millimeters)
+        let (obj, _) = OBJExporter.make(cube, mtlName: "a.mtl", textureName: nil, options: mm)
+        #expect(obj.contains("# Unidade: mm"))
+        let firstVertex = try #require(obj.split(separator: "\n").first { $0.hasPrefix("v ") })
+        let x = try #require(Float(firstVertex.split(separator: " ")[1]))
+        #expect(abs(x - cube.positions[0].x * 1000) < 1e-3, "cubo de 10 cm deve sair com ±50 mm")
+
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("cubo_mm.ply")
+        try PLYExporter.make(cube, options: mm).write(to: url)
+        let back = try PLYReader.read(url: url)
+        #expect(abs(back.positions[6].x - cube.positions[6].x * 1000) < 1e-3)
+        #expect(back.triangles.count == 12)
+    }
+
     @Test func fbxHasHeaderAndFooter() {
         let data = FBXExporter.make(cube, textureName: nil, options: ExportOptions())
         #expect(data.prefix(18) == Data("Kaydara FBX Binary".utf8))
@@ -102,6 +118,10 @@ extension simd_float4x4 {
         // Malha grande e colorida: testa a divisão do 3DS (>65k) e as cores do 3MF/PLY
         _ = try MeshExporter.export(coloredSphere(), format: format, to: dir)
     }
+    // OBJ em milímetros, para testar a importação direta em fatiadores
+    var mmCube = ScanMesh.sampleCube()
+    mmCube.name = "cubo_mm"
+    _ = try MeshExporter.export(mmCube, format: .obj, to: dir, options: ExportOptions(unitlessUnit: .millimeters))
 }
 
 /// Esfera de 5 cm de raio, apoiada em y = 0, com ~90 mil vértices e cor variando com a altura.
