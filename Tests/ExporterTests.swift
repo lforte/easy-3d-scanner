@@ -99,5 +99,33 @@ extension simd_float4x4 {
     let dir = URL(fileURLWithPath: path)
     for format in ExportFormat.allCases {
         _ = try MeshExporter.export(ScanMesh.sampleCube(), format: format, to: dir)
+        // Malha grande e colorida: testa a divisão do 3DS (>65k) e as cores do 3MF/PLY
+        _ = try MeshExporter.export(coloredSphere(), format: format, to: dir)
     }
+}
+
+/// Esfera de 5 cm de raio, apoiada em y = 0, com ~90 mil vértices e cor variando com a altura.
+private func coloredSphere(rings: Int = 300, segments: Int = 300) -> ScanMesh {
+    var mesh = ScanMesh(name: "esfera")
+    let r: Float = 0.05
+    for i in 0...rings {
+        let v = Float(i) / Float(rings) * .pi
+        for j in 0..<segments {
+            let u = Float(j) / Float(segments) * 2 * .pi
+            let n = SIMD3<Float>(sin(v) * cos(u), cos(v), sin(v) * sin(u))
+            mesh.positions.append(n * r + SIMD3(0, r, 0))
+            mesh.normals.append(n)
+            let t = Float(i) / Float(rings)
+            mesh.colors.append(SIMD3(1 - t, 0.3 + 0.4 * abs(sin(u)), t))
+        }
+    }
+    for i in 0..<rings {
+        for j in 0..<segments {
+            let a = UInt32(i * segments + j), b = UInt32(i * segments + (j + 1) % segments)
+            let c = a + UInt32(segments), d = b + UInt32(segments)
+            mesh.triangles.append(SIMD3(a, c, b))
+            mesh.triangles.append(SIMD3(b, c, d))
+        }
+    }
+    return mesh
 }
