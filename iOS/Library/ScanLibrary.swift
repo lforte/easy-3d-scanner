@@ -12,8 +12,15 @@ struct ScanProject: Codable, Identifiable, Hashable {
     var modelFile: String?
     /// Quantidade de fotos capturadas (modos de fotogrametria).
     var imageCount = 0
+    /// Quando o nome foi alterado pela última vez (na sincronização com o Mac, o mais recente vence).
+    var nameModifiedAt: Date?
 
     var hasModel: Bool { modelFile != nil }
+
+    /// Informação extra exibida abaixo do nome: tipo de escaneamento, data e hora.
+    var details: String {
+        "\(mode.title) • \(createdAt.formatted(date: .numeric, time: .shortened))"
+    }
 }
 
 /// Armazena os projetos em Documentos/Scans/<id>/ (visível no app Arquivos).
@@ -63,6 +70,52 @@ final class ScanLibrary {
         try? FileManager.default.createDirectory(at: folder(for: project), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(project) { try? data.write(to: url) }
         reload()
+    }
+
+    /// Muda o nome visível do projeto. O ID (que liga o projeto ao trabalho no Mac) não muda.
+    func rename(_ project: ScanProject, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var p = projects.first(where: { $0.id == project.id }) else { return }
+        p.name = trimmed
+        p.nameModifiedAt = Date()
+        save(p)
+    }
+
+    /// Dados enviados ao Mac na sincronização.
+    func syncInfo() -> [LinkProjectInfo] {
+        projects.map { p in
+            LinkProjectInfo(jobID: p.id, name: p.name, nameModifiedAt: p.nameModifiedAt ?? p.createdAt,
+                            mode: p.mode, createdAt: p.createdAt,
+                            fingerprint: CaptureFingerprint.make(imagesFolder: imagesFolder(for: p)))
+        }
+    }
+
+    /// Aplica os nomes que estavam mais novos no Mac.
+    func applyRemoteNames(_ updates: [LinkProjectInfo]) {
+        for update in updates {
+            guard var p = projects.first(where: { $0.id == update.jobID }),
+                  update.nameModifiedAt > (p.nameModifiedAt ?? p.createdAt) else { continue }
+            p.name = update.name
+            p.nameModifiedAt = update.nameModifiedAt
+            save(p)
+        }
+    }
+
+    /// Apaga as fotos (e dados da captura) mas mantém o modelo 3D, para liberar espaço.
+    func deletePhotos(of project: ScanProject) {
+        try? FileManager.default.removeItem(at: imagesFolder(for: project))
+        try? FileManager.default.createDirectory(at: imagesFolder(for: project), withIntermediateDirectories: true)
+        reload()
+    }
+
+    /// Espaço ocupado (bytes) por uma pasta, somando os arquivos dentro dela.
+    func size(of folder: URL) -> Int64 {
+        guard let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in items {
+            total += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        return total
     }
 
     func delete(_ project: ScanProject) {

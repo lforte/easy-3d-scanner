@@ -2,6 +2,8 @@ import Foundation
 import RealityKit
 import CoreImage
 import CoreVideo
+import ImageIO
+@preconcurrency import AVFoundation
 import simd
 
 /// Qualidade da reconstrução. No iPhone/iPad só existe "reduzida"; no Mac todas.
@@ -32,7 +34,7 @@ nonisolated enum ReconstructionQuality: String, Codable, CaseIterable, Identifia
 }
 
 /// Parâmetros de uma reconstrução por fotogrametria.
-nonisolated struct ReconstructionRequest: Codable, Sendable {
+nonisolated struct ReconstructionRequest: Codable, Sendable, Equatable {
     var mode: ScanMode
     var quality: ReconstructionQuality = .reduced
     /// Aumenta a sensibilidade a detalhes (objetos lisos / pouca textura).
@@ -70,9 +72,16 @@ nonisolated enum PhotogrammetryEngine {
                     let images = imageURLs(in: imagesFolder)
                     let frames = images.map { MatFrameInfo.load(forImage: $0) }
                     let usesMat = frames.contains { $0 != nil }
+                    // Fotos com a gravidade medida (TrueDepth/órbita): permitem deixar o modelo em pé
+                    let gravity = usesMat ? [] : images.map { GravityInfo.load(forImage: $0)?.vector }
+                    let usesGravity = gravity.filter { $0 != nil }.count >= 5
 
                     let session: PhotogrammetrySession
-                    if request.useAIMasking || usesMat {
+                    if usesGravity {
+                        // Amostras numeradas (para casar com as poses), com a profundidade embutida no HEIC
+                        session = try PhotogrammetrySession(input: plainSamples(images: images, mask: request.useAIMasking),
+                                                            configuration: config)
+                    } else if request.useAIMasking || usesMat {
                         continuation.yield(.message(usesMat ? "Usando o tapete para isolar o objeto…" : "Separando o objeto do fundo com IA…"))
                         session = try PhotogrammetrySession(input: maskedSamples(images: images, frames: frames),
                                                             configuration: config)
@@ -83,7 +92,7 @@ nonisolated enum PhotogrammetryEngine {
                     try? FileManager.default.removeItem(at: outputURL)
                     try? FileManager.default.removeItem(at: MatAlignment.url(forModel: outputURL))
                     var requests: [PhotogrammetrySession.Request] = [.modelFile(url: outputURL, detail: request.quality.detail)]
-                    if usesMat { requests.append(.poses) }
+                    if usesMat || usesGravity { requests.append(.poses) }
                     try session.process(requests: requests)
                     // O modelo só é anunciado no fim, depois de o alinhamento (se houver) estar gravado.
                     var finishedModel: URL?
@@ -99,7 +108,11 @@ nonisolated enum PhotogrammetryEngine {
                         case .requestComplete(_, .modelFile(let url)):
                             finishedModel = url
                         case .requestComplete(_, .poses(let poses)):
-                            saveAlignment(poses: poses, frames: frames, model: outputURL, continuation: continuation)
+                            if usesMat {
+                                saveAlignment(poses: poses, frames: frames, model: outputURL, continuation: continuation)
+                            } else {
+                                saveUpright(poses: poses, gravity: gravity, model: outputURL, continuation: continuation)
+                            }
                         case .requestError(_, let error):
                             throw error
                         case .invalidSample(let id, let reason):
@@ -149,6 +162,57 @@ nonisolated enum PhotogrammetryEngine {
                 sample.objectMask = vision
             }
             return sample
+        }
+    }
+
+    /// Amostras sem tapete, numeradas pelo índice da foto. A imagem fica na orientação do sensor para
+    /// coincidir com o mapa de profundidade (TrueDepth/LiDAR), que é anexado quando existe.
+    private static func plainSamples(images: [URL], mask: Bool) -> some Sequence<PhotogrammetrySample> {
+        let context = CIContext()
+        return images.indices.lazy.compactMap { index -> PhotogrammetrySample? in
+            guard let buffer = ObjectMasker.pixelBuffer(from: images[index], context: context, applyOrientation: false) else { return nil }
+            var sample = PhotogrammetrySample(id: index, image: buffer)
+            sample.depthDataMap = depthMap(from: images[index])
+            if mask { sample.objectMask = ObjectMasker.mask(for: buffer) }
+            return sample
+        }
+    }
+
+    /// Mapa de profundidade (metros, Float32) embutido na foto, se houver.
+    private static func depthMap(from url: URL) -> CVPixelBuffer? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        for type in [kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity] {
+            if let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, type) as? [AnyHashable: Any],
+               let depth = try? AVDepthData(fromDictionaryRepresentation: info) {
+                return depth.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32).depthDataMap
+            }
+        }
+        return nil
+    }
+
+    /// Usa a gravidade de cada foto para deixar o modelo em pé (Y para cima) e grava a correção.
+    private static func saveUpright(poses: PhotogrammetrySession.Poses, gravity: [SIMD3<Float>?], model: URL,
+                                    continuation: AsyncThrowingStream<ReconstructionEvent, Error>.Continuation) {
+        var rotations: [simd_quatf] = []
+        var translations: [SIMD3<Float>] = []
+        var vectors: [SIMD3<Float>] = []
+        for (id, pose) in poses.posesBySample.sorted(by: { $0.key < $1.key }) {
+            guard gravity.indices.contains(id), let g = gravity[id] else { continue }
+            rotations.append(pose.rotation)
+            translations.append(pose.translation)
+            vectors.append(g)
+        }
+        guard let result = UprightEstimator.estimate(rotations: rotations, translations: translations, gravity: vectors) else {
+            continuation.yield(.message("Não foi possível descobrir o lado de cima pelo acelerômetro; ajuste a orientação no visualizador."))
+            return
+        }
+        let alignment = MatAlignment(matrix: simd_float4x4(result.rotation).flat, scale: 1, rmsError: result.spread,
+                                     cameraCount: result.cameraCount, removesFloor: false)
+        do {
+            try alignment.save(forModel: model)
+            continuation.yield(.message("Modelo colocado em pé pela gravidade medida em \(result.cameraCount) fotos."))
+        } catch {
+            continuation.yield(.message("Falha ao gravar a orientação: \(error.localizedDescription)"))
         }
     }
 

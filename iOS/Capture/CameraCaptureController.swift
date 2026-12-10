@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import Observation
 import UIKit
+import CoreMotion
 
 /// Controla a câmera para os modos de fotogrametria "manuais":
 /// - órbita sem LiDAR (câmera traseira),
@@ -28,12 +29,20 @@ final class CameraCaptureController: NSObject {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var folder: URL?
     @ObservationIgnored private var inFlight = 0
+    /// Acelerômetro: a gravidade de cada foto permite deixar o modelo em pé depois.
+    @ObservationIgnored private let motion = CMMotionManager()
+    /// Gravidade no instante de cada disparo, na ordem dos disparos.
+    @ObservationIgnored private var pendingGravity: [GravityInfo?] = []
 
     /// Configura a câmera e começa a pré-visualização.
     func start(camera: Camera, saveTo folder: URL) {
         self.folder = folder
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         photoCount = PhotogrammetryEngine.imageURLs(in: folder).count
+        if motion.isDeviceMotionAvailable {
+            motion.deviceMotionUpdateInterval = 1.0 / 30
+            motion.startDeviceMotionUpdates()
+        }
 
         Task {
             guard await AVCaptureDevice.requestAccess(for: .video) else {
@@ -49,6 +58,7 @@ final class CameraCaptureController: NSObject {
 
     func stop() {
         isAutoCapturing = false
+        motion.stopDeviceMotionUpdates()
         let s = session
         sessionQueue.async { s.stopRunning() }
         isRunning = false
@@ -98,6 +108,7 @@ final class CameraCaptureController: NSObject {
     func capturePhoto() {
         guard isRunning, inFlight < 3 else { return }
         inFlight += 1
+        pendingGravity.append(motion.deviceMotion.map { GravityInfo(x: $0.gravity.x, y: $0.gravity.y, z: $0.gravity.z) })
         let settings: AVCapturePhotoSettings
         if output.availablePhotoCodecTypes.contains(.hevc) {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
@@ -124,10 +135,14 @@ final class CameraCaptureController: NSObject {
 
     private func store(_ data: Data?) {
         inFlight = max(0, inFlight - 1)
+        let gravity = pendingGravity.isEmpty ? nil : pendingGravity.removeFirst()
         guard let data, let folder else { return }
         photoCount += 1
         let url = folder.appendingPathComponent(String(format: "IMG_%04d.HEIC", photoCount))
-        Task.detached(priority: .utility) { try? data.write(to: url) }
+        Task.detached(priority: .utility) {
+            try? data.write(to: url)
+            try? gravity?.save(forImage: url)
+        }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 }

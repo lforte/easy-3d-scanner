@@ -6,9 +6,12 @@ import simd
 /// textura e nuvem de pontos (o RealityKit ainda não exibe cores por vértice sem shaders próprios).
 nonisolated enum ScanMeshScene {
 
+    static let modelNodeName = "modelo"
+
     static func makeScene(for mesh: ScanMesh) -> SCNScene {
         let scene = SCNScene()
         let node = SCNNode(geometry: geometry(for: mesh))
+        node.name = modelNodeName
         // Centraliza e coloca o objeto "em pé" sobre a origem
         let b = mesh.bounds
         let center = (b.min + b.max) / 2
@@ -40,6 +43,28 @@ nonisolated enum ScanMeshScene {
         key.eulerAngles = SCNVector3(-Float.pi / 4, Float.pi / 4, 0)
         scene.rootNode.addChildNode(key)
         return scene
+    }
+
+    /// Geometria com dois grupos de triângulos: [0] normais e [1] selecionados (em vermelho).
+    /// Retorna também, para cada grupo, os índices originais dos triângulos (para o toque/clique).
+    static func geometry(for mesh: ScanMesh, selected: Set<Int>) -> (geometry: SCNGeometry, groups: [[Int]]) {
+        guard !selected.isEmpty, !mesh.isPointCloud else {
+            return (geometry(for: mesh), [Array(mesh.triangles.indices), []])
+        }
+        let base = geometry(for: mesh)
+        let normal = mesh.triangles.indices.filter { !selected.contains($0) }
+        let chosen = mesh.triangles.indices.filter { selected.contains($0) }
+        func element(_ tris: [Int]) -> SCNGeometryElement {
+            SCNGeometryElement(indices: tris.flatMap { [mesh.triangles[$0].x, mesh.triangles[$0].y, mesh.triangles[$0].z] },
+                               primitiveType: .triangles)
+        }
+        let geometry = SCNGeometry(sources: base.sources, elements: [element(normal), element(chosen)])
+        let highlight = SCNMaterial()
+        highlight.lightingModel = .constant
+        highlight.isDoubleSided = true
+        highlight.diffuse.contents = CGColor(red: 0.95, green: 0.2, blue: 0.2, alpha: 1)
+        geometry.materials = [base.firstMaterial ?? SCNMaterial(), highlight]
+        return (geometry, [normal, chosen])
     }
 
     static func geometry(for mesh: ScanMesh) -> SCNGeometry {

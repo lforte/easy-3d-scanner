@@ -20,6 +20,8 @@ final class MacLinkClient {
 
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private var connection: LinkConnection?
+    /// Versão do protocolo do Mac conectado (1 = sem retomada nem renomear).
+    @ObservationIgnored private var peerVersion = 1
 
     func startBrowsing() {
         guard browser == nil else { return }
@@ -40,6 +42,41 @@ final class MacLinkClient {
         self.browser = browser
     }
 
+    /// Envia/processa um trabalho agora (a conexão não pode ser usada para sincronizar ao mesmo tempo).
+    @ObservationIgnored private var isBusy = false
+
+    /// Sincroniza os projetos com o Mac: o nome alterado mais recentemente vence, dos dois lados.
+    /// Devolve os nomes que estavam mais novos no Mac, para o iPhone aplicar.
+    func sync(_ projects: [LinkProjectInfo]) async -> [LinkProjectInfo] {
+        guard let connection, !isBusy else { return [] }
+        if peerVersion < 3 {
+            // Mac antigo: só sabe receber renomeações
+            if peerVersion >= 2 {
+                for p in projects {
+                    try? await connection.send(LinkMessage(.rename, LinkRename(jobID: p.jobID, name: p.name, modifiedAt: p.nameModifiedAt)))
+                }
+            }
+            return []
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            try await connection.send(LinkMessage(.sync, LinkSync(projects: projects)))
+            let reply = try await connection.receive()
+            guard reply.kind == .sync else { return [] }
+            return try reply.decode(LinkSync.self).projects
+        } catch {
+            connectionLost(connection)
+            return []
+        }
+    }
+
+    /// Avisa o Mac que o projeto mudou de nome (o ID do projeto liga os dois lados).
+    func rename(projectID: UUID, to name: String, at date: Date = Date()) {
+        guard let connection, peerVersion >= 2 else { return }
+        Task { try? await connection.send(LinkMessage(.rename, LinkRename(jobID: projectID, name: name, modifiedAt: date))) }
+    }
+
     func connect(to mac: DiscoveredMac) async {
         disconnect()
         status = "Conectando a \(mac.name)…"
@@ -50,6 +87,7 @@ final class MacLinkClient {
             try await link.send(LinkMessage(.hello, hello))
             let reply = try await link.receive()
             guard reply.kind == .hello else { throw LinkError.invalidFrame }
+            peerVersion = (try? reply.decode(LinkHello.self).protocolVersion) ?? 1
             connection = link
             connectedName = mac.name
             status = "Conectado a \(mac.name)"
@@ -59,6 +97,12 @@ final class MacLinkClient {
         }
     }
 
+    private func connectionLost(_ link: LinkConnection?) {
+        guard let link, connection === link else { return }
+        disconnect()
+        status = "A conexão com o Mac caiu. Conecte de novo e toque em Processar no Mac para retomar."
+    }
+
     func disconnect() {
         connection?.cancel()
         connection = nil
@@ -66,26 +110,40 @@ final class MacLinkClient {
     }
 
     /// Envia as fotos para o Mac, acompanha o progresso e recebe o USDZ final em `outputURL`.
-    func reconstructRemotely(name: String, imagesFolder: URL, outputURL: URL,
+    /// O `projectID` vira o ID do trabalho no Mac: se o envio for repetido (ex.: depois de uma queda
+    /// de conexão), o Mac retoma o mesmo trabalho e só as fotos que faltam são enviadas.
+    func reconstructRemotely(projectID: UUID, name: String, createdAt: Date, imagesFolder: URL, outputURL: URL,
                              request: ReconstructionRequest) -> AsyncThrowingStream<ReconstructionEvent, Error> {
         let link = connection
+        let peerVersion = peerVersion
+        isBusy = true
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            let task = Task { [weak self] in
                 do {
                     guard let link else { throw LinkError.closed }
-                    let jobID = UUID()
+                    let jobID = projectID
                     let images = PhotogrammetryEngine.imageURLs(in: imagesFolder)
-                    try await link.send(LinkMessage(.jobStart, LinkJobStart(jobID: jobID, name: name, request: request, imageCount: images.count)))
-                    for (i, url) in images.enumerated() {
+                    let files = images + CaptureSidecars.all(in: imagesFolder)
+                    try await link.send(LinkMessage(.jobStart, LinkJobStart(jobID: jobID, name: name, request: request,
+                                                                           imageCount: images.count, createdAt: createdAt)))
+                    // O Mac responde com o que já tem desse trabalho
+                    var already = Set<String>()
+                    if peerVersion >= 2 {
+                        let status = try await link.receive()
+                        guard status.kind == .jobStatus else { throw LinkError.invalidFrame }
+                        already = Set(try status.decode(LinkJobStatus.self).files)
+                    }
+                    let missing = files.filter { !already.contains($0.lastPathComponent) }
+                    if !already.isEmpty {
+                        continuation.yield(.message(missing.isEmpty
+                            ? "O Mac já tem todas as fotos deste projeto."
+                            : "Retomando: o Mac já tem \(files.count - missing.count) arquivos; enviando os \(missing.count) que faltam."))
+                    }
+                    for (i, url) in missing.enumerated() {
                         try Task.checkCancellation()
                         let data = try Data(contentsOf: url)
                         try await link.send(LinkMessage(.image, LinkImageHeader(jobID: jobID, index: i, fileName: url.lastPathComponent), payload: data))
-                        continuation.yield(.progress(fraction: Double(i + 1) / Double(images.count), stage: "Enviando fotos para o Mac", remaining: nil))
-                    }
-                    // Dados do tapete (pose de cada foto), se houver
-                    for (i, url) in MatFrameInfo.sidecars(in: imagesFolder).enumerated() {
-                        try await link.send(LinkMessage(.image, LinkImageHeader(jobID: jobID, index: images.count + i, fileName: url.lastPathComponent),
-                                                        payload: try Data(contentsOf: url)))
+                        continuation.yield(.progress(fraction: Double(i + 1) / Double(missing.count), stage: "Enviando fotos para o Mac", remaining: nil))
                     }
                     try await link.send(LinkMessage(.jobEnd, LinkJobRef(jobID: jobID)))
 
@@ -112,11 +170,14 @@ final class MacLinkClient {
                         }
                     }
                 } catch {
+                    // Queda de conexão: libera o botão "Conectar" para o usuário retomar
+                    if !(error is CancellationError), !Task.isCancelled { self?.connectionLost(link) }
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in
+            continuation.onTermination = { [weak self] _ in
                 task.cancel()
+                Task { @MainActor in self?.isBusy = false }
             }
         }
     }

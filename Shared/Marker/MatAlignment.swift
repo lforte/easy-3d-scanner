@@ -13,6 +13,9 @@ nonisolated struct MatAlignment: Codable, Sendable, Equatable {
     /// Erro médio (RMS) das posições de câmera depois do alinhamento, em metros.
     var rmsError: Float
     var cameraCount: Int
+    /// `false` quando é só a correção de "em pé" pela gravidade (sem tapete: não há piso a remover).
+    /// Arquivos antigos não têm o campo e são do tapete.
+    var removesFloor: Bool?
 
     var transform: simd_float4x4 { simd_float4x4(flat: matrix) }
 
@@ -161,6 +164,7 @@ nonisolated extension ScanMesh {
     func aligned(by alignment: MatAlignment) -> ScanMesh {
         var m = self
         m.apply(transform: alignment.transform)
+        guard alignment.removesFloor ?? true else { return m }
         let cut = m.removingGeometry(below: MatAlignment.floorThickness)
         return cut.positions.isEmpty ? m : cut
     }

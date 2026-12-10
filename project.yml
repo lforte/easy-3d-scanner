@@ -64,6 +64,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.tests
         GENERATE_INFOPLIST_FILE: YES
+        # Os testes de reconstrução (ICP/TSDF) fazem milhões de operações SIMD: sem otimização
+        # levariam minutos em vez de segundos.
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
 
 schemes:
   Easy3DScanner:

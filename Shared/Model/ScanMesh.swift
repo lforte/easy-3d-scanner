@@ -115,34 +115,6 @@ nonisolated struct ScanMesh: Sendable {
         return compacted(triangles: kept)
     }
 
-    /// Mantém apenas o maior componente conectado (remove "sujeira" solta ao redor do objeto).
-    func largestConnectedComponent() -> ScanMesh {
-        guard !triangles.isEmpty else { return self }
-        // Union-Find sobre os vértices
-        var parent = Array(0..<positions.count)
-        func find(_ x: Int) -> Int {
-            var x = x
-            while parent[x] != x {
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            }
-            return x
-        }
-        func union(_ a: Int, _ b: Int) {
-            let ra = find(a), rb = find(b)
-            if ra != rb { parent[ra] = rb }
-        }
-        for t in triangles {
-            union(Int(t.x), Int(t.y))
-            union(Int(t.y), Int(t.z))
-        }
-        var count: [Int: Int] = [:]
-        for t in triangles { count[find(Int(t.x)), default: 0] += 1 }
-        guard let biggest = count.max(by: { $0.value < $1.value })?.key else { return self }
-        let kept = triangles.filter { find(Int($0.x)) == biggest }
-        return compacted(triangles: kept)
-    }
-
     /// Recria a malha só com os vértices usados pelos triângulos informados.
     func compacted(triangles kept: [SIMD3<UInt32>]) -> ScanMesh {
         var remap = [Int32](repeating: -1, count: positions.count)

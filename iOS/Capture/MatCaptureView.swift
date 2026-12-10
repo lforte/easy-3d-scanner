@@ -73,17 +73,21 @@ struct MatCaptureView: View {
                     }
                     .buttonStyle(.bordered)
 
+                    // No automático, o botão central pausa; parado, tira uma foto
                     Button {
-                        scanner.captureNow(force: true)
+                        if scanner.autoCapture { scanner.autoCapture = false } else { scanner.captureNow(force: true) }
                     } label: {
-                        Image(systemName: "circle.inset.filled")
+                        Image(systemName: scanner.autoCapture ? "pause.circle.fill" : "circle.inset.filled")
                             .font(.system(size: 64))
                             .foregroundStyle(scanner.autoCapture ? .red : .white)
                     }
-                    .disabled(!scanner.isTracking)
+                    .disabled(!scanner.isTracking && !scanner.autoCapture)
+                    .accessibilityLabel(scanner.autoCapture ? "Pausar" : "Tirar foto")
 
+                    // Cor própria: a tela usa branco como cor de destaque e o texto sumia
                     Button("Concluir") { finish() }
                         .buttonStyle(.borderedProminent)
+                        .tint(.green)
                         .disabled(scanner.photoCount < 20)
                 }
             }

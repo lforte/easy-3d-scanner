@@ -13,7 +13,9 @@ import Network
 nonisolated enum ScanLink {
     /// Tipo de serviço Bonjour (também declarado em NSBonjourServices no Info.plist do iOS).
     static let serviceType = "_easy3dscan._tcp"
-    static let protocolVersion = 1
+    /// 2: retomada de trabalhos (`jobStatus`) e renomear (`rename`).
+    /// 3: sincronização dos trabalhos ao conectar (`sync`), nos dois sentidos.
+    static let protocolVersion = 3
 
     static func parameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
@@ -29,6 +31,12 @@ nonisolated enum ScanLink {
 
 nonisolated enum LinkMessageKind: UInt8, Sendable {
     case hello = 1, jobStart, image, jobEnd, progress, result, failure, cancel
+    /// Mac → iPhone, logo após `jobStart`: arquivos que o Mac já tem desse trabalho.
+    case jobStatus
+    /// iPhone → Mac: o usuário mudou o nome do trabalho.
+    case rename
+    /// iPhone → Mac ao conectar: lista dos projetos. Mac → iPhone: nomes que mudaram no Mac.
+    case sync
 }
 
 nonisolated struct LinkHello: Codable, Sendable {
@@ -37,11 +45,43 @@ nonisolated struct LinkHello: Codable, Sendable {
     var canProcess: Bool
 }
 
+/// O `jobID` é o identificador único do projeto no iPhone: o mesmo trabalho tem o mesmo ID
+/// nos dois aparelhos, mesmo que o nome mude ou o envio seja repetido.
 nonisolated struct LinkJobStart: Codable, Sendable {
     var jobID: UUID
     var name: String
     var request: ReconstructionRequest
     var imageCount: Int
+    /// Data e hora da captura (informação extra exibida no Mac).
+    var createdAt: Date?
+}
+
+nonisolated struct LinkJobStatus: Codable, Sendable {
+    var jobID: UUID
+    /// Nomes dos arquivos (fotos e dados do tapete) que o Mac já recebeu.
+    var files: [String]
+}
+
+nonisolated struct LinkRename: Codable, Sendable {
+    var jobID: UUID
+    var name: String
+    /// Quando o nome foi alterado (vence a alteração mais recente).
+    var modifiedAt: Date?
+}
+
+/// Um projeto/trabalho na sincronização. Em cada lado, o nome alterado mais recentemente vence.
+nonisolated struct LinkProjectInfo: Codable, Sendable {
+    var jobID: UUID
+    var name: String
+    var nameModifiedAt: Date
+    var mode: ScanMode?
+    var createdAt: Date?
+    /// Impressão digital das fotos: liga projetos a trabalhos enviados antes do código único existir.
+    var fingerprint: String?
+}
+
+nonisolated struct LinkSync: Codable, Sendable {
+    var projects: [LinkProjectInfo]
 }
 
 nonisolated struct LinkImageHeader: Codable, Sendable {

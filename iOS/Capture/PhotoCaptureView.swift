@@ -126,17 +126,21 @@ struct PhotoCaptureView: View {
                 }
                 .buttonStyle(.bordered)
 
+                // No automático, o botão central pausa; parado, tira uma foto
                 Button {
-                    camera.capturePhoto()
+                    if camera.isAutoCapturing { camera.isAutoCapturing = false } else { camera.capturePhoto() }
                 } label: {
-                    Image(systemName: "circle.inset.filled")
+                    Image(systemName: camera.isAutoCapturing ? "pause.circle.fill" : "circle.inset.filled")
                         .font(.system(size: 72))
                         .foregroundStyle(camera.isAutoCapturing ? .red : .white)
                 }
                 .disabled(!camera.isRunning)
+                .accessibilityLabel(camera.isAutoCapturing ? "Pausar" : "Tirar foto")
 
+                // Cor própria: a tela usa branco como cor de destaque e o texto sumia
                 Button("Concluir") { finish() }
                     .buttonStyle(.borderedProminent)
+                    .tint(.green)
                     .disabled(camera.photoCount < 10)
             }
         }

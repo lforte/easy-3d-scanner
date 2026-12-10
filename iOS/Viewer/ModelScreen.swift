@@ -8,103 +8,91 @@ struct ModelScreen: View {
     let project: ScanProject
     let modelURL: URL
 
-    @State private var original: ScanMesh?
-    @State private var mesh: ScanMesh?
-    @State private var scene: SCNScene?
-    @State private var floorCut: Float = 0
+    @State private var editor: MeshEditor?
     @State private var showExport = false
     @State private var arPreviewURL: URL?
     @State private var errorMessage: String?
+    @State private var confirmLeave = false
+    @State private var saveError: String?
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                if let scene {
-                    SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting])
-                        .background(Color(.secondarySystemBackground))
+                if let editor {
+                    InteractiveSceneView(editor: editor)
                 } else if let errorMessage {
                     ContentUnavailableView("Erro ao abrir", systemImage: "exclamationmark.triangle", description: Text(errorMessage))
                 } else {
                     ProgressView("Carregando modelo…")
                 }
             }
-            if let mesh { toolbar(mesh) }
+            if let editor {
+                MeshEditPanel(editor: editor) { revert() }
+                    .padding()
+                    .background(.bar)
+            }
         }
+        // Com alterações não salvas, o "voltar" pergunta antes de sair
+        .navigationBarBackButtonHidden(editor?.isDirty == true)
         .toolbar {
+            if editor?.isDirty == true {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Voltar", systemImage: "chevron.backward") { confirmLeave = true }
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if modelURL.pathExtension.lowercased() == "usdz" {
                     Button("AR", systemImage: "arkit") { arPreviewURL = modelURL }
                 }
                 Button("Exportar", systemImage: "square.and.arrow.up") { showExport = true }
-                    .disabled(mesh == nil)
+                    .disabled(editor == nil)
             }
         }
         .quickLookPreview($arPreviewURL)
+        .confirmationDialog("Salvar as alterações no modelo?", isPresented: $confirmLeave, titleVisibility: .visible) {
+            Button("Salvar") {
+                do { try editor?.save(); dismiss() } catch { saveError = error.localizedDescription }
+            }
+            Button("Descartar alterações", role: .destructive) {
+                editor?.discardUnsaved()
+                dismiss()
+            }
+            Button("Continuar editando", role: .cancel) {}
+        } message: {
+            Text("Se sair sem salvar, as edições feitas desde o último salvamento serão perdidas.")
+        }
+        .alert("Não foi possível salvar", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+            Button("OK") {}
+        } message: { Text(saveError ?? "") }
         .sheet(isPresented: $showExport) {
-            if let mesh {
-                ExportSheet(mesh: mesh, directory: library.exportsFolder(for: project))
+            if let editor {
+                // Exporta a malha já editada (cortes e partes excluídas)
+                ExportSheet(mesh: editor.mesh.renamed(project.name), directory: library.exportsFolder(for: project))
             }
         }
         .task { await load() }
     }
 
-    private func toolbar(_ mesh: ScanMesh) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            let s = mesh.size * 100
-            Text(String(format: "%.1f × %.1f × %.1f cm  •  %d vértices  •  %d faces",
-                        s.x, s.y, s.z, mesh.positions.count, mesh.triangles.count))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            HStack {
-                Text("Cortar base").font(.caption)
-                Slider(value: $floorCut, in: 0...0.2) { editing in
-                    if !editing { applyEdits() }
-                }
-                Text("\(Int(floorCut * 100)) cm").font(.caption.monospacedDigit()).frame(width: 44)
-            }
-            HStack {
-                Button("Remover fragmentos", systemImage: "scissors") {
-                    update(mesh.largestConnectedComponent())
-                }
-                Spacer()
-                Button("Desfazer", systemImage: "arrow.uturn.backward") {
-                    floorCut = 0
-                    if let original { update(original) }
-                }
-            }
-            .buttonStyle(.bordered)
-            .font(.footnote)
-        }
-        .padding()
-        .background(.bar)
-    }
-
     private func load() async {
         let url = modelURL
-        let textureDir = library.modelFolder(for: project)
+        let folder = library.modelFolder(for: project)
         do {
             let loaded = try await Task.detached(priority: .userInitiated) {
-                let mesh = try MeshLoader.load(url: url, textureDirectory: textureDir)
-                // Capturado com o tapete: escala real, Y para cima e tapete/piso removidos
-                if let alignment = MatAlignment.load(forModel: url) { return mesh.aligned(by: alignment) }
-                return mesh
+                // Versão editada salva, se houver; senão o original já alinhado (tapete ou gravidade)
+                try ScanMesh.loadForEditing(model: url, folder: folder)
             }.value
-            original = loaded
-            update(loaded)
+            editor = MeshEditor(mesh: loaded.mesh, saveFolder: folder, isEdited: loaded.isEdited)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    private func applyEdits() {
-        guard let original else { return }
-        let base = original.bounds.min.y
-        update(floorCut > 0 ? original.removingGeometry(below: base + floorCut) : original)
-    }
-
-    private func update(_ newMesh: ScanMesh) {
-        mesh = newMesh
-        scene = ScanMeshScene.makeScene(for: newMesh)
+    /// Apaga a versão editada e volta ao modelo original.
+    private func revert() {
+        MeshArchive.delete(in: library.modelFolder(for: project))
+        editor = nil
+        Task { await load() }
     }
 }
 

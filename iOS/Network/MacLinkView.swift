@@ -3,6 +3,7 @@ import SwiftUI
 /// Tela para conectar o iPhone/iPad ao Easy 3D Scanner Studio no Mac.
 struct MacLinkView: View {
     @Environment(MacLinkClient.self) private var macLink
+    @Environment(ScanLibrary.self) private var library
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -23,7 +24,10 @@ struct MacLinkView: View {
                     }
                     ForEach(macLink.discovered) { mac in
                         Button {
-                            Task { await macLink.connect(to: mac) }
+                            Task {
+                                await macLink.connect(to: mac)
+                                library.applyRemoteNames(await macLink.sync(library.syncInfo()))
+                            }
                         } label: {
                             HStack {
                                 Label(mac.name, systemImage: "desktopcomputer")

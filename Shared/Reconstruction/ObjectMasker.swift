@@ -53,8 +53,10 @@ nonisolated enum ObjectMasker {
     }
 
     /// Carrega uma imagem (HEIC/JPG/PNG) como CVPixelBuffer BGRA.
-    static func pixelBuffer(from url: URL, context: CIContext) -> CVPixelBuffer? {
-        guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { return nil }
+    /// - Parameter applyOrientation: `false` mantém a imagem como o sensor gravou (mesma orientação do
+    ///   mapa de profundidade embutido).
+    static func pixelBuffer(from url: URL, context: CIContext, applyOrientation: Bool = true) -> CVPixelBuffer? {
+        guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty: applyOrientation]) else { return nil }
         let w = Int(image.extent.width), h = Int(image.extent.height)
         var pb: CVPixelBuffer?
         let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]

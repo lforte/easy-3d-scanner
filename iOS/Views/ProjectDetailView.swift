@@ -14,6 +14,9 @@ struct ProjectDetailView: View {
     @State private var errorMessage: String?
     @State private var highSensitivity = false
     @State private var showMacLink = false
+    @State private var renaming: ScanProject?
+    /// Se as fotos têm mapa de profundidade (`nil` = ainda verificando).
+    @State private var hasDepthPhotos: Bool?
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -32,6 +35,14 @@ struct ProjectDetailView: View {
         }
         .navigationTitle(project?.name ?? "")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let project {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Renomear", systemImage: "pencil") { renaming = project }
+                }
+            }
+        }
+        .renameProjectAlert($renaming)
         .onDisappear { job?.cancel() }
         .sheet(isPresented: $showMacLink) { MacLinkView() }
     }
@@ -41,6 +52,8 @@ struct ProjectDetailView: View {
     private func processingPanel(_ project: ScanProject) -> some View {
         Form {
             Section {
+                Label(project.details, systemImage: project.mode.systemImage)
+                    .font(.footnote).foregroundStyle(.secondary)
                 Label("\(PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project)).count) fotos capturadas",
                       systemImage: "photo.stack")
                 if project.mode == .turntable {
@@ -66,14 +79,26 @@ struct ProjectDetailView: View {
             } else {
                 Section("Gerar modelo 3D") {
                     Button {
-                        start(project, remote: false)
+                        if caps.supportsOnDeviceReconstruction {
+                            start(project, remote: false)
+                        } else {
+                            startDepthFusion(project)
+                        }
                     } label: {
                         Label("Processar neste aparelho", systemImage: "iphone")
                     }
-                    .disabled(!caps.supportsOnDeviceReconstruction)
+                    .disabled(!caps.supportsOnDeviceReconstruction && hasDepthPhotos != true)
                     if !caps.supportsOnDeviceReconstruction {
-                        Text("Este aparelho não suporta reconstrução local (requer LiDAR). Use o Mac.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        switch hasDepthPhotos {
+                        case true?:
+                            Text("Sem LiDAR, o modelo é montado pela profundidade TrueDepth das fotos (sem textura, com cor por vértice). Para máxima qualidade, use o Mac.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        case false?:
+                            Text("Estas fotos não têm profundidade. Sem LiDAR, só fotos do modo TrueDepth podem ser processadas no aparelho. Use o Mac.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        case nil:
+                            EmptyView()
+                        }
                     }
 
                     if macLink.isConnected {
@@ -101,6 +126,48 @@ struct ProjectDetailView: View {
                 Section { Text(errorMessage).foregroundStyle(.red) }
             }
         }
+        .task(id: project.id) {
+            // Sem LiDAR: verifica (fora da thread principal) se as fotos trazem profundidade
+            guard !caps.supportsOnDeviceReconstruction else { return }
+            let folder = library.imagesFolder(for: project)
+            hasDepthPhotos = await Task.detached(priority: .utility) {
+                DepthFusionEngine.hasDepthPhotos(in: folder)
+            }.value
+        }
+    }
+
+    /// Reconstrução local sem LiDAR: fusão das profundidades TrueDepth (ICP + TSDF).
+    /// A malha vai para o projeto como PLY (`storeMesh`) e o `ModelScreen` a abre.
+    private func startDepthFusion(_ project: ScanProject) {
+        errorMessage = nil
+        log.removeAll()
+        fraction = 0
+        stage = nil
+        remaining = nil
+        // Modelo novo: a versão editada do anterior não vale mais
+        MeshArchive.delete(in: library.modelFolder(for: project))
+        let stream = DepthFusionEngine.reconstruct(imagesFolder: library.imagesFolder(for: project), name: "modelo")
+
+        job = Task {
+            do {
+                for try await event in stream {
+                    switch event {
+                    case .progress(let f, let s):
+                        fraction = f
+                        stage = s
+                    case .message(let m):
+                        log.append(m)
+                    case .completed(let mesh):
+                        let current = library.projects.first { $0.id == project.id } ?? project
+                        _ = try library.storeMesh(mesh, in: current)
+                    }
+                }
+            } catch is CancellationError {
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            job = nil
+        }
     }
 
     private func start(_ project: ScanProject, remote: Bool) {
@@ -111,11 +178,14 @@ struct ProjectDetailView: View {
         let images = library.imagesFolder(for: project)
         let output = library.modelFolder(for: project).appendingPathComponent("modelo.usdz")
         try? FileManager.default.createDirectory(at: library.modelFolder(for: project), withIntermediateDirectories: true)
+        // Modelo novo: a versão editada do anterior não vale mais
+        MeshArchive.delete(in: library.modelFolder(for: project))
         let request = ReconstructionRequest(mode: project.mode,
                                             quality: remote ? .full : .reduced,
                                             highFeatureSensitivity: highSensitivity)
         let stream = remote
-            ? macLink.reconstructRemotely(name: project.name, imagesFolder: images, outputURL: output, request: request)
+            ? macLink.reconstructRemotely(projectID: project.id, name: project.name, createdAt: project.createdAt,
+                                          imagesFolder: images, outputURL: output, request: request)
             : PhotogrammetryEngine.reconstruct(imagesFolder: images, outputURL: output, request: request)
 
         job = Task {
@@ -140,5 +210,38 @@ struct ProjectDetailView: View {
             }
             job = nil
         }
+    }
+}
+
+/// Alerta para renomear um projeto. O novo nome também é enviado ao Mac, se conectado.
+struct RenameProjectAlert: ViewModifier {
+    @Binding var project: ScanProject?
+    @Environment(ScanLibrary.self) private var library
+    @Environment(MacLinkClient.self) private var macLink
+    @State private var text = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Renomear", isPresented: Binding(get: { project != nil }, set: { if !$0 { project = nil } })) {
+                TextField("Nome", text: $text)
+                Button("Cancelar", role: .cancel) { project = nil }
+                Button("Salvar") {
+                    if let project {
+                        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        library.rename(project, to: name)
+                        if !name.isEmpty { macLink.rename(projectID: project.id, to: name) }
+                    }
+                    project = nil
+                }
+            } message: {
+                if let project { Text(project.details) }
+            }
+            .onChange(of: project?.id) { text = project?.name ?? "" }
+    }
+}
+
+extension View {
+    func renameProjectAlert(_ project: Binding<ScanProject?>) -> some View {
+        modifier(RenameProjectAlert(project: project))
     }
 }
