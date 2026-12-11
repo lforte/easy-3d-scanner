@@ -15,7 +15,8 @@ nonisolated enum ScanLink {
     static let serviceType = "_easy3dscan._tcp"
     /// 2: retomada de trabalhos (`jobStatus`) e renomear (`rename`).
     /// 3: sincronização dos trabalhos ao conectar (`sync`), nos dois sentidos.
-    static let protocolVersion = 3
+    /// 4: restaurar/baixar trabalhos do Mac para o aparelho (`jobList`, `download`).
+    static let protocolVersion = 4
 
     static func parameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
@@ -37,6 +38,14 @@ nonisolated enum LinkMessageKind: UInt8, Sendable {
     case rename
     /// iPhone → Mac ao conectar: lista dos projetos. Mac → iPhone: nomes que mudaram no Mac.
     case sync
+    /// iPhone → Mac (sem cabeçalho): pede a lista de trabalhos. Mac → iPhone: `LinkJobList`.
+    case jobList
+    /// iPhone → Mac: `LinkDownloadRequest` com os arquivos desejados de um trabalho.
+    case download
+    /// Mac → iPhone: um arquivo do trabalho (`LinkDownloadFile` + conteúdo).
+    case downloadFile
+    /// Mac → iPhone: fim dos arquivos pedidos (`LinkJobRef`).
+    case downloadEnd
 }
 
 nonisolated struct LinkHello: Codable, Sendable {
@@ -82,6 +91,39 @@ nonisolated struct LinkProjectInfo: Codable, Sendable {
 
 nonisolated struct LinkSync: Codable, Sendable {
     var projects: [LinkProjectInfo]
+}
+
+/// Um trabalho guardado no Mac, como aparece na tela "Trabalhos no Mac" do iPhone.
+nonisolated struct LinkRemoteJob: Codable, Sendable, Identifiable {
+    var jobID: UUID
+    var name: String
+    var nameModifiedAt: Date?
+    var mode: ScanMode
+    var createdAt: Date
+    /// Fotos e dados de captura (gravidade, tapete) disponíveis para baixar.
+    var imageFiles: [String]
+    var imageBytes: Int64
+    /// Arquivos do modelo pronto (o primeiro é o modelo principal), vazio se ainda não foi processado.
+    var modelFiles: [String]
+    var modelBytes: Int64
+    var id: UUID { jobID }
+    var modelFile: String? { modelFiles.first }
+}
+
+nonisolated struct LinkJobList: Codable, Sendable {
+    var jobs: [LinkRemoteJob]
+}
+
+nonisolated struct LinkDownloadRequest: Codable, Sendable {
+    var jobID: UUID
+    var files: [String]
+}
+
+nonisolated struct LinkDownloadFile: Codable, Sendable {
+    var jobID: UUID
+    var fileName: String
+    /// `true` para arquivos do modelo (vão para a pasta Model/), `false` para fotos (Images/).
+    var isModel: Bool
 }
 
 nonisolated struct LinkImageHeader: Codable, Sendable {

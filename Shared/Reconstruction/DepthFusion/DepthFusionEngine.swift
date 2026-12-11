@@ -17,6 +17,12 @@ nonisolated enum DepthFusionEvent: Sendable {
 /// e executa o `DepthFusionPipeline`.
 nonisolated enum DepthFusionEngine {
 
+    /// `false` quando o app foi compilado sem otimização (-Onone, o padrão do Debug no Xcode):
+    /// nesse caso a reconstrução fica centenas de vezes mais lenta.
+    static var isOptimizedBuild: Bool { !_isDebugAssertConfiguration() }
+
+    static let unoptimizedWarning = "Este app foi compilado sem otimização (Debug -Onone): a reconstrução no aparelho fica centenas de vezes mais lenta. Use a configuração Release ou SWIFT_OPTIMIZATION_LEVEL = -O."
+
     /// Se as fotos da pasta trazem mapa de profundidade (verifica as primeiras).
     static func hasDepthPhotos(in folder: URL) -> Bool {
         let images = PhotogrammetryEngine.imageURLs(in: folder)
@@ -25,20 +31,18 @@ nonisolated enum DepthFusionEngine {
     }
 
     /// Reconstrói as fotos de `imagesFolder` e devolve a malha (o chamador decide onde salvá-la).
-    static func reconstruct(imagesFolder: URL, name: String,
+    static func reconstruct(imagesFolder: URL, name: String, algorithm: DepthFusionAlgorithm = .easy3D,
                             settings: DepthFusionSettings = DepthFusionSettings()) -> AsyncThrowingStream<DepthFusionEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task.detached(priority: .userInitiated) {
                 do {
                     let images = PhotogrammetryEngine.imageURLs(in: imagesFolder)
                     guard images.contains(where: { depthData(from: $0) != nil }) else { throw DepthFusionError.noDepthPhotos }
-                    continuation.yield(.message("Reconstruindo neste aparelho com a profundidade TrueDepth de \(images.count) fotos."))
-                    let result = try DepthFusionPipeline.run(
-                        frameCount: images.count, name: name, settings: settings,
-                        load: { loadFrame(from: images[$0]) },
-                        progress: { fraction, stage in
-                            continuation.yield(.progress(fraction: fraction, stage: stage))
-                        })
+                    if !isOptimizedBuild { continuation.yield(.message(unoptimizedWarning)) }
+                    continuation.yield(.message("Reconstruindo neste aparelho com a profundidade TrueDepth de \(images.count) fotos (\(algorithm.title))."))
+                    let result = try run(images: images, name: name, algorithm: algorithm, settings: settings) { fraction, stage in
+                        continuation.yield(.progress(fraction: fraction, stage: stage))
+                    }
                     for m in result.messages { continuation.yield(.message(m)) }
                     continuation.yield(.completed(result.mesh))
                     continuation.finish()
@@ -47,6 +51,25 @@ nonisolated enum DepthFusionEngine {
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Executa o algoritmo escolhido de forma síncrona (também usado pelos testes).
+    static func run(images: [URL], name: String, algorithm: DepthFusionAlgorithm,
+                    settings: DepthFusionSettings = DepthFusionSettings(),
+                    progress: (Double, String) -> Void = { _, _ in }) throws -> DepthFusionResult {
+        switch algorithm {
+        case .easy3D:
+            return try DepthFusionPipeline.run(frameCount: images.count, name: name, settings: settings,
+                                               load: { loadFrame(from: images[$0]) }, progress: progress)
+        case .standardCyborg:
+            #if canImport(StandardCyborgFusion)
+            return try StandardCyborgFusionEngine.run(images: images, name: name, settings: settings,
+                                                      load: loadFrame(from:), progress: progress)
+            #else
+            return try DepthFusionPipeline.run(frameCount: images.count, name: name, settings: settings,
+                                               load: { loadFrame(from: images[$0]) }, progress: progress)
+            #endif
         }
     }
 

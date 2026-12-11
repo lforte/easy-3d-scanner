@@ -16,7 +16,9 @@ final class MacLinkClient {
     private(set) var discovered: [DiscoveredMac] = []
     private(set) var connectedName: String?
     private(set) var status = "Procurando Macs na rede…"
-    var isConnected: Bool { connection != nil }
+    /// Lido de `connectedName` (observado): `connection` é ignorada pela observação, e telas que só
+    /// consultavam `isConnected` não eram atualizadas ao conectar.
+    var isConnected: Bool { connectedName != nil }
 
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private var connection: LinkConnection?
@@ -75,6 +77,76 @@ final class MacLinkClient {
     func rename(projectID: UUID, to name: String, at date: Date = Date()) {
         guard let connection, peerVersion >= 2 else { return }
         Task { try? await connection.send(LinkMessage(.rename, LinkRename(jobID: projectID, name: name, modifiedAt: date))) }
+    }
+
+    // MARK: - Restaurar trabalhos do Mac
+
+    /// Se o Mac conectado sabe listar e enviar trabalhos (Studio com protocolo 4 ou mais novo).
+    var canRestore: Bool { isConnected && peerVersion >= 4 }
+
+    enum RestoreError: LocalizedError {
+        case notConnected, outdatedMac, busy
+        var errorDescription: String? {
+            switch self {
+            case .notConnected: "Conecte a um Mac primeiro."
+            case .outdatedMac: "Atualize o Easy 3D Scanner Studio no Mac para restaurar trabalhos."
+            case .busy: "O Mac está ocupado com outro envio. Tente de novo quando ele terminar."
+            }
+        }
+    }
+
+    /// Trabalhos guardados no Mac (fotos e modelo disponíveis para baixar).
+    func remoteJobs() async throws -> [LinkRemoteJob] {
+        let link = try beginExchange()
+        defer { isBusy = false }
+        do {
+            try await link.send(LinkMessage(kind: .jobList))
+            while true {
+                let reply = try await link.receive()
+                if reply.kind == .jobList { return try reply.decode(LinkJobList.self).jobs }
+            }
+        } catch {
+            connectionLost(link)
+            throw error
+        }
+    }
+
+    /// Baixa arquivos de um trabalho do Mac. `onFile` recebe cada arquivo (para gravar no projeto)
+    /// e o número de arquivos já recebidos.
+    func download(_ files: [String], of jobID: UUID,
+                  onFile: (LinkDownloadFile, Data, Int) throws -> Void) async throws {
+        guard !files.isEmpty else { return }
+        let link = try beginExchange()
+        defer { isBusy = false }
+        do {
+            try await link.send(LinkMessage(.download, LinkDownloadRequest(jobID: jobID, files: files)))
+            var received = 0
+            while true {
+                try Task.checkCancellation()
+                let msg = try await link.receive()
+                switch msg.kind {
+                case .downloadFile:
+                    received += 1
+                    try onFile(try msg.decode(LinkDownloadFile.self), msg.payload, received)
+                case .downloadEnd:
+                    return
+                default:
+                    break
+                }
+            }
+        } catch {
+            // Cancelar no meio deixa mensagens pendentes na conexão: reconecta do zero
+            connectionLost(link)
+            throw error
+        }
+    }
+
+    private func beginExchange() throws -> LinkConnection {
+        guard let connection else { throw RestoreError.notConnected }
+        guard peerVersion >= 4 else { throw RestoreError.outdatedMac }
+        guard !isBusy else { throw RestoreError.busy }
+        isBusy = true
+        return connection
     }
 
     func connect(to mac: DiscoveredMac) async {

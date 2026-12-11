@@ -3,6 +3,9 @@ import SwiftUI
 /// Escolhe a tela de captura certa para cada modo e para os recursos do aparelho.
 struct CaptureContainerView: View {
     let project: ScanProject
+    /// Acrescentando fotos a um projeto existente: pula as perguntas que só valem para captura nova
+    /// (no TrueDepth, vai direto para as fotos com profundidade).
+    var appending = false
     /// Chamado ao terminar: projeto atualizado, ou `nil` se o usuário cancelou.
     let onFinish: (ScanProject?) -> Void
 
@@ -41,7 +44,7 @@ struct CaptureContainerView: View {
         case .lidar:
             LiDARScanView(project: project, onFinish: onFinish)
         case .trueDepth:
-            switch trueDepthChoice {
+            switch trueDepthChoice ?? (appending ? .head : nil) {
             case .face: FaceScanView(project: project, onFinish: onFinish)
             case .head: PhotoCaptureView(project: project, style: .trueDepth, onFinish: onFinish)
             case nil: trueDepthMenu

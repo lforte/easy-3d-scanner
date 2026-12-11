@@ -263,6 +263,25 @@ final class StudioServer {
                             }
                         }
 
+                    case .jobList:
+                        try await link.send(LinkMessage(.jobList, LinkJobList(jobs: jobs.map(remoteInfo))))
+
+                    case .download:
+                        let request = try msg.decode(LinkDownloadRequest.self)
+                        if let job = jobs.first(where: { $0.id == request.jobID }) {
+                            let info = remoteInfo(job)
+                            for name in request.files {
+                                // Só arquivos que o Mac anunciou (nunca caminhos arbitrários)
+                                let isModel = info.modelFiles.contains(name)
+                                guard isModel || info.imageFiles.contains(name) else { continue }
+                                let url = (isModel ? job.folder : job.imagesFolder).appendingPathComponent(name)
+                                guard let data = try? Data(contentsOf: url) else { continue }
+                                try await link.send(LinkMessage(.downloadFile, LinkDownloadFile(jobID: job.id, fileName: name, isModel: isModel),
+                                                                payload: data))
+                            }
+                        }
+                        try await link.send(LinkMessage(.downloadEnd, LinkJobRef(jobID: request.jobID)))
+
                     case .sync:
                         let sync = try msg.decode(LinkSync.self)
                         let updates = syncProjects(sync.projects)
@@ -355,6 +374,34 @@ final class StudioServer {
         job.save()
         if let index = jobs.firstIndex(where: { $0.id == old.id }) { jobs[index] = job } else { jobs.insert(job, at: 0) }
         return job
+    }
+
+    // MARK: - Restaurar no aparelho
+
+    /// Descrição do trabalho para o iPhone restaurar ou completar (fotos e arquivos do modelo).
+    func remoteInfo(_ job: StudioJob) -> LinkRemoteJob {
+        let fm = FileManager.default
+        func size(_ url: URL) -> Int64 { Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+
+        let images = job.imagesDeleted ? [] : PhotogrammetryEngine.imageURLs(in: job.imagesFolder) + CaptureSidecars.all(in: job.imagesFolder)
+        var modelFiles: [URL] = []
+        if let model = job.outputURL, fm.fileExists(atPath: model.path) {
+            // Modelo, texturas extraídas e alinhamento ("modelo*") + versão editada no Mac
+            let base = model.deletingPathExtension().lastPathComponent
+            let others = ((try? fm.contentsOfDirectory(at: job.folder, includingPropertiesForKeys: [.isRegularFileKey])) ?? [])
+                .filter { url in
+                    let name = url.lastPathComponent
+                    guard url != model, (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
+                    return name.hasPrefix(base + ".") || name.hasPrefix(base + "_")
+                        || name == MeshArchive.fileName || name == MeshArchive.textureName
+                }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            modelFiles = [model] + others
+        }
+        return LinkRemoteJob(jobID: job.id, name: job.name, nameModifiedAt: job.nameModifiedAt, mode: job.request.mode,
+                             createdAt: job.createdAt,
+                             imageFiles: images.map(\.lastPathComponent), imageBytes: images.reduce(0) { $0 + size($1) },
+                             modelFiles: modelFiles.map(\.lastPathComponent), modelBytes: modelFiles.reduce(0) { $0 + size($1) })
     }
 
     // MARK: - Gerenciar trabalhos

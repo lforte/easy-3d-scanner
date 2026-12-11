@@ -161,3 +161,111 @@ struct MeshSaveAndOrientationTests {
         #expect(UprightEstimator.estimate(rotations: r, translations: t, gravity: g) == nil)
     }
 }
+
+#if os(macOS)
+import SceneKit
+
+/// Controles de câmera do Mac (padrão Bambu Studio).
+@MainActor
+struct CameraControlTests {
+    @Test func zoomOrbitAndPanAroundPivot() {
+        let editor = MeshEditor(mesh: ScanMesh.sampleCube(size: 0.1))
+        let view = SCNView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.scene = editor.scene
+        view.pointOfView = editor.cameraNode
+        editor.attach(to: view)
+        let pov = editor.cameraNode
+        func distance() -> Float { simd_length(pov.simdWorldPosition - editor.pivot) }
+        // Projeção do pivô na tela (pontos; Y para cima), calculada à mão pela câmera
+        func screen() -> SIMD3<Float> {
+            let local = pov.simdConvertPosition(editor.pivot, from: nil)
+            let f = Float(150) / tan(Float(pov.camera!.fieldOfView) * .pi / 360)
+            return SIMD3(local.x / -local.z * f, local.y / -local.z * f, 0)
+        }
+
+        let d0 = distance()
+        editor.zoom(0.5)
+        #expect(distance() < d0 * 0.7, "rolar para cima aproxima")
+        editor.zoom(-0.5)
+        #expect(abs(distance() - d0) < d0 * 0.01, "rolar para baixo afasta de volta")
+
+        let before = screen()
+        editor.orbit(dx: 80, dy: 30)
+        #expect(abs(distance() - d0) < d0 * 0.001, "girar mantém a distância ao pivô")
+        #expect(simd_length(screen() - before) < 1.5, "o pivô continua no mesmo lugar da tela")
+
+        // Arrastar 50 pontos para a direita leva o pivô 50 pontos para a direita na tela
+        let start = screen()
+        editor.pan(dx: 50, dy: 0, viewHeight: 300)
+        let moved = screen() - start
+        #expect(abs(moved.x - 50) < 2 && abs(moved.y) < 2)
+        // Arrastar para baixo (deltaY positivo no AppKit) leva o pivô para baixo
+        let start2 = screen()
+        editor.pan(dx: 0, dy: 40, viewHeight: 300)
+        #expect(abs((screen() - start2).y + 40) < 2)
+        #expect(simd_length(editor.pivotNode.simdWorldPosition - editor.pivot) < 1e-5, "marcador no pivô")
+    }
+}
+#endif
+
+#if os(macOS)
+/// O zoom continua funcionando depois de deslocar a vista (o pivô fora do centro).
+@MainActor
+struct ZoomAfterPanTests {
+    @Test func zoomKeepsWorkingAfterPan() {
+        let editor = MeshEditor(mesh: ScanMesh.sampleCube(size: 0.1))
+        let view = SCNView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.scene = editor.scene
+        view.pointOfView = editor.cameraNode
+        editor.attach(to: view)
+        let pov = editor.cameraNode
+        func depth() -> Float { simd_dot(editor.pivot - pov.simdWorldPosition, pov.simdWorldFront) }
+
+        editor.pan(dx: 180, dy: -120, viewHeight: 300) // pivô bem fora do centro
+        var last = depth()
+        for _ in 0..<15 {
+            editor.zoom(0.12)
+            #expect(depth() < last || depth() <= editor.radius * 0.05 + 1e-5, "cada passo aproxima")
+            last = depth()
+        }
+        for _ in 0..<15 {
+            editor.zoom(-0.12)
+            #expect(depth() > last, "cada passo afasta")
+            last = depth()
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+/// A rotação vertical não trava ao passar por cima do modelo nem depois da vista de cima.
+@MainActor
+struct OrbitVerticalTests {
+    @Test func verticalOrbitNeverStops() {
+        let editor = MeshEditor(mesh: ScanMesh.sampleCube(size: 0.1))
+        let view = SCNView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.scene = editor.scene
+        view.pointOfView = editor.cameraNode
+        editor.attach(to: view)
+        let pov = editor.cameraNode
+        let d0 = simd_length(pov.simdWorldPosition - editor.pivot)
+
+        // Arrasta para baixo continuamente: a câmera deve dar a volta completa por cima do modelo
+        var previous = pov.simdWorldFront
+        for _ in 0..<160 {
+            editor.orbit(dx: 0, dy: 5)
+            let front = pov.simdWorldFront
+            #expect(simd_dot(front, previous) < 0.99999, "cada passo gira")
+            previous = front
+        }
+        #expect(abs(simd_length(pov.simdWorldPosition - editor.pivot) - d0) < d0 * 0.001)
+
+        // Vista de cima (indicador de eixos) e depois arrastar: tem que sair dela
+        editor.lookAlong(SIMD3(0, 1, 0))
+        pov.simdWorldTransform = pov.presentation.simdWorldTransform
+        let top = pov.simdWorldFront
+        editor.orbit(dx: 0, dy: -20)
+        #expect(simd_dot(pov.simdWorldFront, top) < 0.999)
+    }
+}
+#endif

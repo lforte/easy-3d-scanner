@@ -139,12 +139,12 @@ struct GuidedCaptureView: View {
         var config = ObjectCaptureSession.Configuration()
         config.checkpointDirectory = library.folder(for: project).appendingPathComponent("Checkpoint", isDirectory: true)
         config.isOverCaptureEnabled = true
-        session.start(imagesDirectory: library.imagesFolder(for: project), configuration: config)
+        session.start(imagesDirectory: library.captureFolder(for: project), configuration: config)
     }
 
     private func finish() {
         var p = project
-        p.imageCount = PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project)).count
+        p.imageCount = PhotogrammetryEngine.imageURLs(in: library.captureFolder(for: project)).count
         library.save(p)
         onFinish(p)
     }

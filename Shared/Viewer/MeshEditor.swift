@@ -23,6 +23,11 @@ final class MeshEditor {
     private(set) var hasSavedEdits: Bool
     /// Orientação da câmera, para o indicador de eixos (atualizada enquanto a vista gira).
     private(set) var cameraOrientation = simd_quatf(angle: 0, axis: SIMD3(0, 1, 0))
+    /// Mostra os anéis de rotação em volta do modelo (como no Blender).
+    var showsRotationRings = true
+    /// Centro do modelo na tela (pontos da vista) e raio dos anéis de rotação; `nil` = fora da tela.
+    private(set) var screenCenter: CGPoint?
+    private(set) var screenRadius: CGFloat = 100
 
     /// Cena exibida. O nó do modelo é mantido; só a geometria é trocada a cada edição.
     @ObservationIgnored let scene: SCNScene
@@ -54,8 +59,41 @@ final class MeshEditor {
         modelNode = scene.rootNode.childNode(withName: ScanMeshScene.modelNodeName, recursively: false) ?? SCNNode()
         cameraNode = scene.rootNode.childNode(withName: "camera", recursively: false) ?? SCNNode()
         radius = max(simd_length(mesh.size) / 2, 0.01)
+        pivotNode = Self.makePivotMarker()
+        scene.rootNode.addChildNode(pivotNode)
         recomputeParts()
         refreshGeometry()
+    }
+
+    /// Ponto em volta do qual a câmera gira: o centro do modelo (que fica com a base em Y = 0).
+    var pivot: SIMD3<Float> { SIMD3(0, mesh.size.y / 2, 0) }
+
+    /// Marcador do pivô (ponto laranja com anel branco), sempre desenhado por cima do modelo.
+    @ObservationIgnored let pivotNode: SCNNode
+
+    private static func makePivotMarker() -> SCNNode {
+        func material(_ color: CGColor) -> SCNMaterial {
+            let m = SCNMaterial()
+            m.lightingModel = .constant
+            m.diffuse.contents = color
+            m.readsFromDepthBuffer = false
+            m.writesToDepthBuffer = false
+            return m
+        }
+        let root = SCNNode()
+        root.name = "pivo"
+        let dot = SCNNode(geometry: SCNSphere(radius: 0.35))
+        dot.geometry?.materials = [material(CGColor(red: 1, green: 0.55, blue: 0.1, alpha: 1))]
+        dot.renderingOrder = 1001
+        let ring = SCNNode(geometry: SCNTorus(ringRadius: 0.8, pipeRadius: 0.07))
+        ring.geometry?.materials = [material(CGColor(red: 1, green: 1, blue: 1, alpha: 0.9))]
+        ring.simdEulerAngles = SIMD3(.pi / 2, 0, 0) // de frente para a câmera
+        ring.renderingOrder = 1000
+        root.addChildNode(ring)
+        root.addChildNode(dot)
+        // O anel sempre de frente para quem olha
+        root.constraints = [SCNBillboardConstraint()]
+        return root
     }
 
     var canSelectParts: Bool { !mesh.isPointCloud && !mesh.triangles.isEmpty }
@@ -113,6 +151,39 @@ final class MeshEditor {
         commit(rotated)
     }
 
+    // MARK: Rotação livre (anéis)
+
+    /// Posição do nó antes da rotação em andamento.
+    @ObservationIgnored private var rotationBase: SIMD3<Float>?
+
+    /// Mostra o modelo girado `angle` radianos em torno de `axis` (direção na cena), pelo centro do modelo,
+    /// sem recalcular a malha. Usado enquanto o anel é arrastado.
+    func previewRotation(axis: SIMD3<Float>, angle: Float) {
+        if rotationBase == nil { rotationBase = modelNode.simdPosition }
+        guard let base = rotationBase else { return }
+        let center = SIMD3<Float>(0, mesh.size.y / 2, 0)
+        let r = simd_float4x4(simd_quatf(angle: angle, axis: simd_normalize(axis)))
+        modelNode.simdTransform = Self.translation(center) * r * Self.translation(base - center)
+    }
+
+    /// Aplica de verdade a rotação mostrada (uma única edição para "desfazer").
+    /// A câmera fica onde está; o modelo volta a apoiar a base no chão.
+    func commitRotation(axis: SIMD3<Float>, angle: Float) {
+        guard let base = rotationBase else { return }
+        rotationBase = nil
+        modelNode.simdTransform = Self.translation(base)
+        guard abs(angle) > 0.0005 else { return }
+        var rotated = mesh
+        rotated.apply(transform: simd_float4x4(simd_quatf(angle: angle, axis: simd_normalize(axis))))
+        commit(rotated, recenterCamera: false)
+    }
+
+    private static func translation(_ t: SIMD3<Float>) -> simd_float4x4 {
+        var m = matrix_identity_float4x4
+        m.columns.3 = SIMD4(t, 1)
+        return m
+    }
+
     /// Chamado a cada movimento do controle "Cortar base": mostra o corte na hora, sem recalcular a malha
     /// (a parte de baixo é escondida pela placa de vídeo). O corte de verdade é feito ao soltar.
     func previewFloorCut() {
@@ -164,7 +235,7 @@ final class MeshEditor {
         afterEdit()
     }
 
-    private func commit(_ new: ScanMesh) {
+    private func commit(_ new: ScanMesh, recenterCamera: Bool = true) {
         guard !new.positions.isEmpty else { return }
         endCutSession()
         history.append((mesh, currentVersion))
@@ -172,7 +243,7 @@ final class MeshEditor {
         mesh = new
         currentVersion = nextVersion
         nextVersion += 1
-        afterEdit()
+        afterEdit(recenterCamera: recenterCamera)
     }
 
     private func endCutSession() {
@@ -183,10 +254,10 @@ final class MeshEditor {
         setCutPlane(nil)
     }
 
-    private func afterEdit() {
+    private func afterEdit(recenterCamera: Bool = true) {
         selectedParts = []
         recomputeParts()
-        refreshGeometry(recenterCamera: true)
+        refreshGeometry(recenterCamera: recenterCamera)
     }
 
     // MARK: Salvar
@@ -216,6 +287,79 @@ final class MeshEditor {
     /// Chamado pela vista a cada quadro (já na thread principal) quando a câmera se move.
     func cameraMoved(to orientation: simd_quatf) {
         cameraOrientation = orientation
+        updateScreenProjection()
+    }
+
+    /// Recalcula onde o centro do modelo aparece na tela e o tamanho dos anéis de rotação
+    /// (envolvem o modelo, mas sem passar do tamanho da vista).
+    func updateScreenProjection() {
+        guard let view, let pov = view.pointOfView else { return }
+        let target = SIMD3<Float>(0, mesh.size.y / 2, 0)
+        let p = view.projectPoint(SCNVector3(target))
+        let edge = view.projectPoint(SCNVector3(target + pov.simdWorldRight * radius))
+        guard p.z > 0, p.z < 1 else {
+            if screenCenter != nil { screenCenter = nil }
+            return
+        }
+        var center = CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))
+        #if os(macOS)
+        center.y = view.bounds.height - center.y // no Mac a origem da vista é embaixo
+        #endif
+        let projected = hypot(CGFloat(edge.x) - CGFloat(p.x), CGFloat(edge.y) - CGFloat(p.y))
+        let limit = max(min(view.bounds.width, view.bounds.height) * 0.4, 50)
+        let r = min(max(projected * 1.05, 50), limit)
+        if let old = screenCenter, hypot(old.x - center.x, old.y - center.y) < 0.5, abs(screenRadius - r) < 0.5 { return }
+        screenCenter = center
+        screenRadius = r
+    }
+
+    // MARK: Controles de câmera (mouse no Mac, como no Bambu Studio)
+
+    /// Gira a câmera em volta do pivô. `dx`/`dy` em pontos de tela.
+    func orbit(dx: CGFloat, dy: CGFloat) {
+        guard let pov = view?.pointOfView else { return }
+        // Rotação vertical livre: dá para passar por cima e por baixo do modelo (como no Blender/Bambu).
+        // Com a câmera de cabeça para baixo, o giro horizontal é invertido para continuar seguindo o mouse.
+        let upsideDown = pov.simdWorldUp.y < 0
+        let yaw = simd_quatf(angle: -Float(dx) * 0.008 * (upsideDown ? -1 : 1), axis: SIMD3(0, 1, 0))
+        let pitch = simd_quatf(angle: -Float(dy) * 0.008, axis: pov.simdWorldRight)
+        let rotation = pitch * yaw
+        pov.simdWorldPosition = pivot + rotation.act(pov.simdWorldPosition - pivot)
+        pov.simdWorldOrientation = rotation * pov.simdWorldOrientation
+        cameraMoved(to: pov.simdWorldOrientation)
+    }
+
+    /// Desloca a vista no plano da tela: o modelo (e o pivô junto) acompanha o mouse.
+    func pan(dx: CGFloat, dy: CGFloat, viewHeight: CGFloat) {
+        guard let pov = view?.pointOfView, viewHeight > 0 else { return }
+        let depth = max(simd_dot(pivot - pov.simdWorldPosition, pov.simdWorldFront), radius * 0.05)
+        let fov = Float(pov.camera?.fieldOfView ?? 60) * .pi / 180
+        let perPoint = 2 * depth * tan(fov / 2) / Float(viewHeight)
+        pov.simdWorldPosition += -pov.simdWorldRight * Float(dx) * perPoint + pov.simdWorldUp * Float(dy) * perPoint
+        cameraMoved(to: pov.simdWorldOrientation)
+    }
+
+    /// Aproxima (`amount` > 0) ou afasta (< 0) a câmera, na direção para onde ela olha.
+    func zoom(_ amount: CGFloat) {
+        guard let pov = view?.pointOfView, amount != 0 else { return }
+        // Distância medida ao longo da direção em que a câmera olha (não em linha reta até o pivô):
+        // depois de deslocar a vista o pivô fica fora do centro, e a distância em linha reta não diminui
+        // como esperado, o que fazia o zoom travar ou inverter.
+        let front = pov.simdWorldFront
+        let depth = simd_dot(pivot - pov.simdWorldPosition, front)
+        let minDepth = radius * 0.05, maxDepth = radius * 80
+        let factor = Float(exp(-Double(amount)))
+        let step: Float
+        if depth <= minDepth {
+            // Pivô muito perto ou atrás da câmera: anda um passo fixo (para afastar ou atravessar)
+            step = amount > 0 ? radius * 0.05 * Float(min(amount, 1)) : -radius * 0.2 * Float(min(-amount, 1))
+        } else if amount > 0 {
+            step = depth - max(depth * factor, minDepth)
+        } else {
+            step = depth - min(depth * factor, max(depth, maxDepth))
+        }
+        pov.simdWorldPosition += front * step
+        cameraMoved(to: pov.simdWorldOrientation)
     }
 
     /// Vira a câmera para olhar o modelo de um eixo (indicador de eixos).
@@ -272,6 +416,7 @@ final class MeshEditor {
     private func recenter(moveCamera: Bool) {
         radius = max(simd_length(mesh.size) / 2, 0.01)
         let target = SIMD3<Float>(0, mesh.size.y / 2, 0)
+        pivotNode.simdPosition = target
         guard let view else { return }
         view.defaultCameraController.automaticTarget = false
         view.defaultCameraController.target = SCNVector3(target)
@@ -285,6 +430,7 @@ final class MeshEditor {
             pov.camera?.zFar = Double(radius) * 100
         }
         cameraOrientation = view.pointOfView?.simdWorldOrientation ?? cameraOrientation
+        updateScreenProjection()
     }
 
     // MARK: Corte ao vivo (shader)

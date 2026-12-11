@@ -306,4 +306,55 @@ nonisolated struct DepthFusionTests {
             _ = try DepthFusionPipeline.run(frameCount: 1, name: "x", load: { frames[$0] })
         }
     }
+
+    // MARK: - StandardCyborg
+
+    @Test func standardCyborgReconstructsRotatingObject() throws {
+        guard StandardCyborgFusionEngine.isAvailable else { return }
+        let steps = 14
+        let truePoses = (0..<steps).map { Self.orbitPose(angle: Float($0) * 8 * .pi / 180) }
+        let frames = truePoses.map { Self.render(pose: $0, wallDepth: 0.9) }
+        let urls = (0..<steps).map { URL(fileURLWithPath: "/quadro/\($0)") }
+        let result = try StandardCyborgFusionEngine.run(images: urls, name: "teste", settings: DepthFusionSettings(),
+                                                        load: { frames[urls.firstIndex(of: $0)!] }, progress: { _, _ in })
+        #expect(result.registeredCount >= steps / 2)
+        // A convenção de câmera põe as poses no mesmo referencial das verdadeiras (relativas à 1ª
+        // foto). A biblioteca deriva alguns graus (o ICP dela foi feito para vídeo a 30 fps e aqui a
+        // parede ao fundo puxa para "parado"), mas um eixo ou sentido trocado daria erro de 2× o giro.
+        let first = truePoses[0]
+        for (i, pose) in result.poses.enumerated() {
+            guard let pose, let p0 = result.poses[0] else { continue }
+            let truth = first.rigidInverse * truePoses[i]
+            let error = truth.rigidInverse * (p0.rigidInverse * pose)
+            #expect(Self.rotationAngle(error) < 0.4 * Self.rotationAngle(truth) + 2 * .pi / 180, "rotação da foto \(i)")
+        }
+        if let pose = result.poses[1], let p0 = result.poses[0] {
+            let error = (first.rigidInverse * truePoses[1]).rigidInverse * (p0.rigidInverse * pose)
+            #expect(Self.rotationAngle(error) < 2 * .pi / 180)
+            #expect(simd_length(error.translation) < 0.005)
+        }
+        // A malha Poisson fica sobre a superfície do objeto
+        let mesh = result.worldMesh
+        #expect(mesh.triangles.count > 300)
+        guard let p0 = result.poses[0] else { return }
+        let toFirstCamera = first * p0.rigidInverse
+        let near = mesh.positions.filter { abs(Self.sceneSDF(toFirstCamera.transformPoint($0))) < 0.004 }.count
+        #expect(Float(near) > Float(mesh.positions.count) * 0.5)
+    }
+
+    @Test func bplyHeaderMatchesPayload() throws {
+        let frame = Self.render(pose: Self.orbitPose(angle: 0))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("teste-\(UUID().uuidString).ply")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try StandardCyborgFusionEngine.writeBPLY(frame, to: url, timestamp: 1)
+        let data = try Data(contentsOf: url)
+        let end = try #require(data.range(of: Data("end_header\n".utf8)))
+        let header = String(decoding: data[..<end.lowerBound], as: UTF8.self)
+        let metadataSize = try #require(header.split(separator: "\n").first { $0.hasPrefix("element metadata") }
+            .flatMap { Int($0.split(separator: " ").last!) })
+        let n = frame.width * frame.height
+        #expect(data.count - end.upperBound == metadataSize + n * 3 * 4 + n * 4)
+        let json = try JSONSerialization.jsonObject(with: data[end.upperBound..<end.upperBound + metadataSize]) as? [String: Any]
+        #expect(json?["width"] as? Int == frame.width)
+    }
 }

@@ -41,6 +41,18 @@ struct MacLinkView: View {
                 }
                 if macLink.isConnected {
                     Section {
+                        NavigationLink {
+                            RemoteJobsView()
+                        } label: {
+                            Label("Restaurar / sincronizar trabalhos do Mac", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(!macLink.canRestore)
+                    } footer: {
+                        Text(macLink.canRestore
+                             ? "Baixa para este aparelho os trabalhos guardados no Mac (fotos e modelo), ou completa os que estão faltando arquivos."
+                             : "Atualize o Easy 3D Scanner Studio no Mac para restaurar trabalhos.")
+                    }
+                    Section {
                         Button("Desconectar", role: .destructive) { macLink.disconnect() }
                     }
                 }

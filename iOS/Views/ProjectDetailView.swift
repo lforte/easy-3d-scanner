@@ -15,8 +15,12 @@ struct ProjectDetailView: View {
     @State private var highSensitivity = false
     @State private var showMacLink = false
     @State private var renaming: ScanProject?
+    /// Projeto recebendo mais fotos (abre a tela de captura)
+    @State private var addingPhotos: ScanProject?
     /// Se as fotos têm mapa de profundidade (`nil` = ainda verificando).
     @State private var hasDepthPhotos: Bool?
+    /// Algoritmo da reconstrução local por profundidade (lembrado entre sessões para comparar)
+    @AppStorage("depthFusionAlgorithm") private var depthAlgorithm: DepthFusionAlgorithm = .easy3D
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -45,6 +49,12 @@ struct ProjectDetailView: View {
         .renameProjectAlert($renaming)
         .onDisappear { job?.cancel() }
         .sheet(isPresented: $showMacLink) { MacLinkView() }
+        .fullScreenCover(item: $addingPhotos) { project in
+            CaptureContainerView(project: project, appending: true) { result in
+                library.finishAppendingPhotos(to: project, keep: result != nil)
+                addingPhotos = nil
+            }
+        }
     }
 
     // MARK: - Processamento
@@ -56,6 +66,15 @@ struct ProjectDetailView: View {
                     .font(.footnote).foregroundStyle(.secondary)
                 Label("\(PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project)).count) fotos capturadas",
                       systemImage: "photo.stack")
+                if project.mode != .lidar {
+                    Button {
+                        library.beginAppendingPhotos(to: project)
+                        addingPhotos = project
+                    } label: {
+                        Label("Adicionar mais fotos", systemImage: "plus.viewfinder")
+                    }
+                    .disabled(job != nil)
+                }
                 if project.mode == .turntable {
                     Label("A IA vai separar o objeto do fundo em cada foto.", systemImage: "wand.and.stars")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -91,8 +110,19 @@ struct ProjectDetailView: View {
                     if !caps.supportsOnDeviceReconstruction {
                         switch hasDepthPhotos {
                         case true?:
+                            if DepthFusionAlgorithm.available.count > 1 {
+                                Picker("Algoritmo", selection: $depthAlgorithm) {
+                                    ForEach(DepthFusionAlgorithm.available) { Text($0.title).tag($0) }
+                                }
+                                Text(depthAlgorithm.detail)
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
                             Text("Sem LiDAR, o modelo é montado pela profundidade TrueDepth das fotos (sem textura, com cor por vértice). Para máxima qualidade, use o Mac.")
                                 .font(.footnote).foregroundStyle(.secondary)
+                            if !DepthFusionEngine.isOptimizedBuild {
+                                Label(DepthFusionEngine.unoptimizedWarning, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.footnote).foregroundStyle(.orange)
+                            }
                         case false?:
                             Text("Estas fotos não têm profundidade. Sem LiDAR, só fotos do modo TrueDepth podem ser processadas no aparelho. Use o Mac.")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -126,7 +156,7 @@ struct ProjectDetailView: View {
                 Section { Text(errorMessage).foregroundStyle(.red) }
             }
         }
-        .task(id: project.id) {
+        .task(id: "\(project.id)-\(project.imageCount)") {
             // Sem LiDAR: verifica (fora da thread principal) se as fotos trazem profundidade
             guard !caps.supportsOnDeviceReconstruction else { return }
             let folder = library.imagesFolder(for: project)
@@ -136,7 +166,7 @@ struct ProjectDetailView: View {
         }
     }
 
-    /// Reconstrução local sem LiDAR: fusão das profundidades TrueDepth (ICP + TSDF).
+    /// Reconstrução local sem LiDAR: fusão das profundidades TrueDepth (algoritmo escolhido no seletor).
     /// A malha vai para o projeto como PLY (`storeMesh`) e o `ModelScreen` a abre.
     private func startDepthFusion(_ project: ScanProject) {
         errorMessage = nil
@@ -146,7 +176,8 @@ struct ProjectDetailView: View {
         remaining = nil
         // Modelo novo: a versão editada do anterior não vale mais
         MeshArchive.delete(in: library.modelFolder(for: project))
-        let stream = DepthFusionEngine.reconstruct(imagesFolder: library.imagesFolder(for: project), name: "modelo")
+        let stream = DepthFusionEngine.reconstruct(imagesFolder: library.imagesFolder(for: project), name: "modelo",
+                                                    algorithm: depthAlgorithm)
 
         job = Task {
             do {

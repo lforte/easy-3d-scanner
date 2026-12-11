@@ -34,6 +34,10 @@ struct MeshEditPanel: View {
                 Button("X") { editor.rotate90(axis: 0) }.help("Gira em torno do eixo X (vermelho)")
                 Button("Y") { editor.rotate90(axis: 2, clockwise: true) }.help("Gira em torno do eixo Y (verde)")
                 Button("Z") { editor.rotate90(axis: 1) }.help("Gira em torno do eixo Z (azul, vertical)")
+                Toggle(isOn: $editor.showsRotationRings) { Image(systemName: "rotate.3d") }
+                    .toggleStyle(.button)
+                    .help("Anéis de rotação em volta do modelo: arraste um anel para girar livremente")
+                    .accessibilityLabel("Anéis de rotação")
                 Spacer()
                 if editor.saveFolder != nil {
                     if editor.hasSavedEdits, let onRevert {

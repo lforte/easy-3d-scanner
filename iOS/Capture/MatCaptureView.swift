@@ -94,7 +94,7 @@ struct MatCaptureView: View {
             .padding()
         }
         .tint(.white)
-        .onAppear { scanner.prepare(folder: library.imagesFolder(for: project), mat: mat) }
+        .onAppear { scanner.prepare(folder: library.captureFolder(for: project), mat: mat) }
         .onDisappear { scanner.stop() }
         .alert("Tapete", isPresented: .constant(scanner.errorMessage != nil)) {
             Button("OK") { onFinish(nil) }

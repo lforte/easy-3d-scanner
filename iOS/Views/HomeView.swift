@@ -61,6 +61,7 @@ struct HomeView: View {
                                 titleVisibility: .visible, presenting: deleting) { project in
                 Button("Apagar o projeto e todos os arquivos", role: .destructive) { library.delete(project) }
                 if project.hasModel && library.size(of: library.imagesFolder(for: project)) > 0 {
+                    Button("Apagar só o modelo 3D (manter as fotos)") { library.deleteModel(of: project) }
                     Button("Apagar só as fotos (manter o modelo 3D)") { library.deletePhotos(of: project) }
                 }
                 Button("Cancelar", role: .cancel) {}

@@ -14,6 +14,7 @@ struct ModelScreen: View {
     @State private var errorMessage: String?
     @State private var confirmLeave = false
     @State private var saveError: String?
+    @State private var confirmDeleteModel = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -47,9 +48,24 @@ struct ModelScreen: View {
                 }
                 Button("Exportar", systemImage: "square.and.arrow.up") { showExport = true }
                     .disabled(editor == nil)
+                if hasPhotos {
+                    Menu("Mais", systemImage: "ellipsis.circle") {
+                        Button("Apagar modelo e reprocessar…", systemImage: "arrow.triangle.2.circlepath", role: .destructive) {
+                            confirmDeleteModel = true
+                        }
+                    }
+                }
             }
         }
         .quickLookPreview($arPreviewURL)
+        .confirmationDialog("Apagar o modelo 3D?", isPresented: $confirmDeleteModel, titleVisibility: .visible) {
+            Button("Apagar só o modelo (manter as fotos)", role: .destructive) {
+                library.deleteModel(of: project)
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("As fotos continuam no aparelho: você pode processar de novo (aqui ou no Mac), trocar o algoritmo ou adicionar mais fotos antes. Os arquivos já exportados não são apagados.")
+        }
         .confirmationDialog("Salvar as alterações no modelo?", isPresented: $confirmLeave, titleVisibility: .visible) {
             Button("Salvar") {
                 do { try editor?.save(); dismiss() } catch { saveError = error.localizedDescription }
@@ -72,6 +88,10 @@ struct ModelScreen: View {
             }
         }
         .task { await load() }
+    }
+
+    private var hasPhotos: Bool {
+        !PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project)).isEmpty
     }
 
     private func load() async {

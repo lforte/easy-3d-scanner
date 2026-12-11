@@ -85,7 +85,7 @@ struct PhotoCaptureView: View {
         .tint(.white)
         .onAppear {
             camera.start(camera: style == .trueDepth ? .front : .back,
-                         saveTo: library.imagesFolder(for: project))
+                         saveTo: library.captureFolder(for: project))
             if style == .turntable { camera.interval = 1.0 }
         }
         .onDisappear { camera.stop() }
