@@ -17,10 +17,6 @@ struct ProjectDetailView: View {
     @State private var renaming: ScanProject?
     /// Projeto recebendo mais fotos (abre a tela de captura)
     @State private var addingPhotos: ScanProject?
-    /// Se as fotos têm mapa de profundidade (`nil` = ainda verificando).
-    @State private var hasDepthPhotos: Bool?
-    /// Algoritmo da reconstrução local por profundidade (lembrado entre sessões para comparar)
-    @AppStorage("depthFusionAlgorithm") private var depthAlgorithm: DepthFusionAlgorithm = .easy3D
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -98,37 +94,14 @@ struct ProjectDetailView: View {
             } else {
                 Section("Gerar modelo 3D") {
                     Button {
-                        if caps.supportsOnDeviceReconstruction {
-                            start(project, remote: false)
-                        } else {
-                            startDepthFusion(project)
-                        }
+                        start(project, remote: false)
                     } label: {
                         Label("Processar neste aparelho", systemImage: "iphone")
                     }
-                    .disabled(!caps.supportsOnDeviceReconstruction && hasDepthPhotos != true)
+                    .disabled(!caps.supportsOnDeviceReconstruction)
                     if !caps.supportsOnDeviceReconstruction {
-                        switch hasDepthPhotos {
-                        case true?:
-                            if DepthFusionAlgorithm.available.count > 1 {
-                                Picker("Algoritmo", selection: $depthAlgorithm) {
-                                    ForEach(DepthFusionAlgorithm.available) { Text($0.title).tag($0) }
-                                }
-                                Text(depthAlgorithm.detail)
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
-                            Text("Sem LiDAR, o modelo é montado pela profundidade TrueDepth das fotos (sem textura, com cor por vértice). Para máxima qualidade, use o Mac.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                            if !DepthFusionEngine.isOptimizedBuild {
-                                Label(DepthFusionEngine.unoptimizedWarning, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.footnote).foregroundStyle(.orange)
-                            }
-                        case false?:
-                            Text("Estas fotos não têm profundidade. Sem LiDAR, só fotos do modo TrueDepth podem ser processadas no aparelho. Use o Mac.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        case nil:
-                            EmptyView()
-                        }
+                        Text("Este aparelho não suporta reconstrução local (requer LiDAR). Use o Mac.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
 
                     if macLink.isConnected {
@@ -155,49 +128,6 @@ struct ProjectDetailView: View {
             if let errorMessage {
                 Section { Text(errorMessage).foregroundStyle(.red) }
             }
-        }
-        .task(id: "\(project.id)-\(project.imageCount)") {
-            // Sem LiDAR: verifica (fora da thread principal) se as fotos trazem profundidade
-            guard !caps.supportsOnDeviceReconstruction else { return }
-            let folder = library.imagesFolder(for: project)
-            hasDepthPhotos = await Task.detached(priority: .utility) {
-                DepthFusionEngine.hasDepthPhotos(in: folder)
-            }.value
-        }
-    }
-
-    /// Reconstrução local sem LiDAR: fusão das profundidades TrueDepth (algoritmo escolhido no seletor).
-    /// A malha vai para o projeto como PLY (`storeMesh`) e o `ModelScreen` a abre.
-    private func startDepthFusion(_ project: ScanProject) {
-        errorMessage = nil
-        log.removeAll()
-        fraction = 0
-        stage = nil
-        remaining = nil
-        // Modelo novo: a versão editada do anterior não vale mais
-        MeshArchive.delete(in: library.modelFolder(for: project))
-        let stream = DepthFusionEngine.reconstruct(imagesFolder: library.imagesFolder(for: project), name: "modelo",
-                                                    algorithm: depthAlgorithm)
-
-        job = Task {
-            do {
-                for try await event in stream {
-                    switch event {
-                    case .progress(let f, let s):
-                        fraction = f
-                        stage = s
-                    case .message(let m):
-                        log.append(m)
-                    case .completed(let mesh):
-                        let current = library.projects.first { $0.id == project.id } ?? project
-                        _ = try library.storeMesh(mesh, in: current)
-                    }
-                }
-            } catch is CancellationError {
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            job = nil
         }
     }
 

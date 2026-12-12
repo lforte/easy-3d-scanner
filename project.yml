@@ -21,12 +21,6 @@ settings:
     DEVELOPMENT_TEAM: U596GK75MH
     CODE_SIGN_STYLE: Automatic
 
-# StandardCyborgFusion (MIT): fusão de surfels + malha Poisson para TrueDepth, usada como algoritmo
-# alternativo de reconstrução local. Cópia reduzida em Vendor/ (veja Vendor/StandardCyborg/Package.swift).
-packages:
-  StandardCyborg:
-    path: Vendor/StandardCyborg
-
 targets:
   # App iOS/iPadOS (captura + reconstrução local quando suportado)
   Easy3DScanner:
@@ -35,9 +29,6 @@ targets:
     sources:
       - path: Shared
       - path: iOS
-    dependencies:
-      - package: StandardCyborg
-        product: StandardCyborgFusion
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.app
@@ -46,12 +37,6 @@ targets:
         INFOPLIST_FILE: iOS/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
-      configs:
-        Debug:
-          # A reconstrução local (ICP/TSDF) faz centenas de milhões de operações SIMD por foto: sem
-          # otimização (-Onone) ela fica ~250× mais lenta. O app continua com DEBUG ativo e depurável,
-          # só o passo a passo fica menos preciso.
-          SWIFT_OPTIMIZATION_LEVEL: "-O"
 
   # App macOS "Studio": recebe as fotos do iPhone e faz a reconstrução pesada
   Easy3DScannerMac:
@@ -60,9 +45,6 @@ targets:
     sources:
       - path: Shared
       - path: macOS
-    dependencies:
-      - package: StandardCyborg
-        product: StandardCyborgFusion
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.mac
@@ -80,16 +62,10 @@ targets:
     sources:
       - path: Shared
       - path: Tests
-    dependencies:
-      - package: StandardCyborg
-        product: StandardCyborgFusion
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.tests
         GENERATE_INFOPLIST_FILE: YES
-        # Os testes de reconstrução (ICP/TSDF) fazem milhões de operações SIMD: sem otimização
-        # levariam minutos em vez de segundos.
-        SWIFT_OPTIMIZATION_LEVEL: "-O"
 
 schemes:
   Easy3DScanner:

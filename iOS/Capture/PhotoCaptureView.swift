@@ -86,7 +86,9 @@ struct PhotoCaptureView: View {
         .onAppear {
             camera.start(camera: style == .trueDepth ? .front : .back,
                          saveTo: library.captureFolder(for: project))
-            if style == .turntable { camera.interval = 1.0 }
+            // TrueDepth e turntable sem tapete: 1 foto a cada 0,5 s no automático (o Mac recebe mais vistas).
+            // O turntable com o tapete Easy3D usa outra tela (MatCaptureView), que dispara pelos ângulos.
+            camera.interval = style == .orbit ? 1.0 : 0.5
         }
         .onDisappear { camera.stop() }
         .alert("Câmera", isPresented: .constant(camera.errorMessage != nil)) {
