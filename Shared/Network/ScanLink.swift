@@ -16,7 +16,9 @@ nonisolated enum ScanLink {
     /// 2: retomada de trabalhos (`jobStatus`) e renomear (`rename`).
     /// 3: sincronização dos trabalhos ao conectar (`sync`), nos dois sentidos.
     /// 4: restaurar/baixar trabalhos do Mac para o aparelho (`jobList`, `download`).
-    static let protocolVersion = 4
+    /// 5: máscaras do filtro de profundidade (`IMG_0001.depthmask`) enviadas junto com as fotos.
+    ///    Vão como os outros arquivos auxiliares (`image`), então Macs antigos só as ignoram.
+    static let protocolVersion = 5
 
     static func parameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()

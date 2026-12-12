@@ -75,9 +75,12 @@ nonisolated enum PhotogrammetryEngine {
                     // Fotos com a gravidade medida (TrueDepth/órbita): permitem deixar o modelo em pé
                     let gravity = usesMat ? [] : images.map { GravityInfo.load(forImage: $0)?.vector }
                     let usesGravity = gravity.filter { $0 != nil }.count >= 5
+                    // Máscaras do filtro de profundidade (TrueDepth) gravadas no iPhone, ao lado das fotos
+                    let usesDepthMasks = !usesMat && DepthMask.hasMasks(for: images)
 
                     let session: PhotogrammetrySession
-                    if usesGravity {
+                    if usesGravity || usesDepthMasks {
+                        if usesDepthMasks { continuation.yield(.message("Usando as máscaras do filtro de profundidade para isolar o objeto…")) }
                         // Amostras numeradas (para casar com as poses), com a profundidade embutida no HEIC
                         session = try PhotogrammetrySession(input: plainSamples(images: images, mask: request.useAIMasking),
                                                             configuration: config)
@@ -167,13 +170,20 @@ nonisolated enum PhotogrammetryEngine {
 
     /// Amostras sem tapete, numeradas pelo índice da foto. A imagem fica na orientação do sensor para
     /// coincidir com o mapa de profundidade (TrueDepth/LiDAR), que é anexado quando existe.
+    /// A máscara do filtro de profundidade (se a foto tiver uma) vira o `objectMask`; senão, o Vision
+    /// é usado quando `mask` pede.
     private static func plainSamples(images: [URL], mask: Bool) -> some Sequence<PhotogrammetrySample> {
         let context = CIContext()
         return images.indices.lazy.compactMap { index -> PhotogrammetrySample? in
             guard let buffer = ObjectMasker.pixelBuffer(from: images[index], context: context, applyOrientation: false) else { return nil }
             var sample = PhotogrammetrySample(id: index, image: buffer)
             sample.depthDataMap = depthMap(from: images[index])
-            if mask { sample.objectMask = ObjectMasker.mask(for: buffer) }
+            if let depthMask = DepthMask.loadPixelBuffer(forImage: images[index], width: CVPixelBufferGetWidth(buffer),
+                                                         height: CVPixelBufferGetHeight(buffer)) {
+                sample.objectMask = depthMask
+            } else if mask {
+                sample.objectMask = ObjectMasker.mask(for: buffer)
+            }
             return sample
         }
     }

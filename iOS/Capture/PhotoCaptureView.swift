@@ -44,7 +44,8 @@ struct PhotoCaptureView: View {
 
     var body: some View {
         ZStack {
-            CameraPreview(session: camera.session, mirrored: style == .trueDepth)
+            CameraPreview(session: camera.session, mirrored: style == .trueDepth,
+                          overlay: style == .trueDepth ? camera.depthFilter.overlayLayer : nil)
                 .ignoresSafeArea()
 
             if style == .turntable {
@@ -62,6 +63,19 @@ struct PhotoCaptureView: View {
                     }
                     .buttonStyle(.bordered)
                     Spacer()
+                    if showsDepthFilter {
+                        Button {
+                            camera.depthFilterSettings.enabled.toggle()
+                        } label: {
+                            Label("Filtro", systemImage: camera.depthFilterSettings.enabled
+                                  ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                                .font(.caption.bold())
+                                .padding(8)
+                                .background(camera.depthFilterSettings.enabled ? Color.red.opacity(0.8) : Color.gray.opacity(0.6),
+                                            in: .capsule)
+                        }
+                        .accessibilityLabel(camera.depthFilterSettings.enabled ? "Desligar filtro de profundidade" : "Ligar filtro de profundidade")
+                    }
                     if camera.depthEnabled {
                         Label("Profundidade", systemImage: "cube.transparent")
                             .font(.caption.bold())
@@ -77,6 +91,9 @@ struct PhotoCaptureView: View {
                         .onTapGesture { showInstructions = false }
                 }
                 Spacer()
+                if showsDepthFilter, camera.depthFilterSettings.enabled {
+                    depthFilterPanel
+                }
                 progress
                 controls
             }
@@ -96,6 +113,45 @@ struct PhotoCaptureView: View {
         } message: {
             Text(camera.errorMessage ?? "")
         }
+    }
+
+    /// O filtro de profundidade só existe no TrueDepth, quando a profundidade ao vivo está disponível.
+    private var showsDepthFilter: Bool { style == .trueDepth && camera.depthFilterAvailable }
+
+    /// Ajuste da faixa de distância do filtro (automático pelo objeto mais próximo ou manual).
+    private var depthFilterPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Faixa", selection: $camera.depthFilterSettings.automatic) {
+                Text("Automático").tag(true)
+                Text("Manual").tag(false)
+            }
+            .pickerStyle(.segmented)
+            if camera.depthFilterSettings.automatic {
+                HStack {
+                    Text("Profundidade do objeto: \(Int(camera.depthFilterSettings.thickness * 100)) cm")
+                        .font(.caption.monospacedDigit())
+                    Slider(value: $camera.depthFilterSettings.thickness, in: 0.1...1.0, step: 0.05)
+                }
+            } else {
+                HStack {
+                    Text("Distância máxima: \(Int(camera.depthFilterSettings.manualFar * 100)) cm")
+                        .font(.caption.monospacedDigit())
+                    Slider(value: $camera.depthFilterSettings.manualFar, in: 0.2...2.0, step: 0.05)
+                }
+            }
+            Text(depthRangeText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(.ultraThinMaterial, in: .rect(cornerRadius: 12))
+    }
+
+    private var depthRangeText: String {
+        guard let r = camera.depthRange else {
+            return "Aponte para o objeto: nada foi encontrado no centro da imagem."
+        }
+        return "Objeto entre \(Int(r.near * 100)) e \(Int(r.far * 100)) cm • vermelho = fundo removido"
     }
 
     private var progress: some View {
@@ -161,10 +217,21 @@ struct PhotoCaptureView: View {
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var mirrored = false
+    /// Camada desenhada por cima da imagem (sobreposição do filtro de profundidade).
+    var overlay: CALayer? = nil
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        var overlay: CALayer?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // Mesmo enquadramento da prévia (preenche a tela, 4:3 cortado como a câmera)
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            overlay?.frame = bounds
+            CATransaction.commit()
+        }
     }
 
     func makeUIView(context: Context) -> PreviewView {
@@ -172,6 +239,10 @@ struct CameraPreview: UIViewRepresentable {
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
         view.backgroundColor = .black
+        if let overlay {
+            view.layer.addSublayer(overlay)
+            view.overlay = overlay
+        }
         return view
     }
 

@@ -26,9 +26,10 @@ nonisolated struct GravityInfo: Codable, Sendable {
     }
 }
 
-/// Arquivos auxiliares gravados ao lado das fotos (tapete e gravidade), que também vão para o Mac.
+/// Arquivos auxiliares gravados ao lado das fotos (tapete, gravidade e máscara do filtro de profundidade),
+/// que também vão para o Mac.
 nonisolated enum CaptureSidecars {
-    static let suffixes = [".mat.json", ".gravity.json"]
+    static let suffixes = [".mat.json", ".gravity.json", DepthMask.sidecarSuffix]
 
     static func isSidecar(_ name: String) -> Bool { suffixes.contains { name.hasSuffix($0) } }
 
