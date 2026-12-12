@@ -17,6 +17,10 @@ struct ProjectDetailView: View {
     @State private var renaming: ScanProject?
     /// Projeto recebendo mais fotos (abre a tela de captura)
     @State private var addingPhotos: ScanProject?
+    /// As fotos trazem mapa de profundidade (TrueDepth): habilita a pipeline em teste.
+    @State private var hasDepthPhotos = false
+    /// Pipeline em teste: alinha só a parte de cima (cabeça) ou o objeto inteiro.
+    @AppStorage("scannerPipelineHeadOnly") private var pipelineHeadOnly = true
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -43,6 +47,14 @@ struct ProjectDetailView: View {
             }
         }
         .renameProjectAlert($renaming)
+        .task(id: projectID) {
+            // Verifica fora da thread principal se as fotos trazem profundidade
+            guard let project else { return }
+            let images = PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project))
+            hasDepthPhotos = await Task.detached(priority: .utility) {
+                images.count >= 3 && images.prefix(12).contains { CaptureFrameIO.depthData(from: $0) != nil }
+            }.value
+        }
         .onDisappear { job?.cancel() }
         .sheet(isPresented: $showMacLink) { MacLinkView() }
         .fullScreenCover(item: $addingPhotos) { project in
@@ -120,6 +132,24 @@ struct ProjectDetailView: View {
                 }
             }
 
+            if job == nil {
+                Section {
+                    Button {
+                        startScannerPipeline(project)
+                    } label: {
+                        Label("Pipeline 3D Scanner neste aparelho", systemImage: "testtube.2")
+                    }
+                    .disabled(!hasDepthPhotos)
+                    Toggle("Só a cabeça (ignora o tronco)", isOn: $pipelineHeadOnly)
+                    Text(hasDepthPhotos
+                         ? "Protótipo: pontos de interesse (ORB) + ICP + grafo de poses + TSDF + textura, como o 3D Scanner App. Não muda o processamento no Mac."
+                         : "Precisa de fotos com profundidade (modo TrueDepth).")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    Text("Features em fase de teste")
+                }
+            }
+
             if !log.isEmpty {
                 Section("Mensagens") {
                     ForEach(log.indices, id: \.self) { Text(log[$0]).font(.footnote) }
@@ -128,6 +158,45 @@ struct ProjectDetailView: View {
             if let errorMessage {
                 Section { Text(errorMessage).foregroundStyle(.red) }
             }
+        }
+    }
+
+    /// Pipeline em teste (estilo 3D Scanner App) no próprio aparelho. Salva o modelo como OBJ texturizado.
+    private func startScannerPipeline(_ project: ScanProject) {
+        errorMessage = nil
+        log.removeAll()
+        fraction = 0
+        stage = nil
+        remaining = nil
+        MeshArchive.delete(in: library.modelFolder(for: project))
+        let images = PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project))
+        var settings = ScannerPipelineSettings()
+        settings.keepTopHeight = pipelineHeadOnly ? 0.28 : nil
+        // Atlas menor no aparelho (memória)
+        settings.texture.maxAtlasSide = 4096
+        let textureFolder = FileManager.default.temporaryDirectory.appendingPathComponent("pipeline-\(UUID().uuidString)")
+        let (stream, continuation) = AsyncStream<(Double, String)>.makeStream()
+        let work = Task.detached(priority: .userInitiated) { () throws -> ScannerPipelineResult in
+            defer { continuation.finish() }
+            return try ScannerPipeline.run(images: images, name: "modelo", settings: settings, textureFolder: textureFolder) { f, s in
+                continuation.yield((f, s))
+            }
+        }
+        job = Task {
+            let progress = Task { for await (f, s) in stream { fraction = f; stage = s } }
+            do {
+                let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                progress.cancel()
+                log.append(contentsOf: result.report.summary.split(separator: "\n").map(String.init))
+                log.append(contentsOf: result.report.messages)
+                let current = library.projects.first { $0.id == project.id } ?? project
+                _ = try library.storeTexturedMesh(result.mesh, in: current)
+            } catch is CancellationError {
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            try? FileManager.default.removeItem(at: textureFolder)
+            job = nil
         }
     }
 

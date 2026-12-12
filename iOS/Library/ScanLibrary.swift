@@ -269,6 +269,21 @@ final class ScanLibrary {
         }.sorted { $0.createdAt > $1.createdAt }
     }
 
+    /// Salva uma malha texturizada como OBJ (+ MTL + PNG) no projeto (pipeline em teste).
+    func storeTexturedMesh(_ mesh: ScanMesh, in project: ScanProject) throws -> ScanProject {
+        var p = project
+        let folder = modelFolder(for: p)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var named = mesh
+        named.name = "modelo"
+        _ = try MeshExporter.export(named, format: .obj, to: folder)
+        // O .zip gerado para compartilhar não é necessário aqui
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("modelo_obj.zip"))
+        p.modelFile = "modelo.obj"
+        save(p)
+        return p
+    }
+
     /// Salva uma malha gerada diretamente (LiDAR/TrueDepth) como PLY no projeto.
     func storeMesh(_ mesh: ScanMesh, in project: ScanProject) throws -> ScanProject {
         var p = project
