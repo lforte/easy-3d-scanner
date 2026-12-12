@@ -37,6 +37,11 @@ targets:
         INFOPLIST_FILE: iOS/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+      configs:
+        Debug:
+          # Branch de teste: o protótipo híbrido (textura, ajuste de escala) faz centenas de milhões de
+          # operações; sem otimização (-Onone) fica ~250× mais lento. O app continua com DEBUG ativo.
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
 
   # App macOS "Studio": recebe as fotos do iPhone e faz a reconstrução pesada
   Easy3DScannerMac:
@@ -66,6 +71,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.tests
         GENERATE_INFOPLIST_FILE: YES
+        # Os testes do protótipo híbrido (TSDF, textura) fazem milhões de operações: sem otimização
+        # levariam minutos em vez de segundos.
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
 
 schemes:
   Easy3DScanner:
