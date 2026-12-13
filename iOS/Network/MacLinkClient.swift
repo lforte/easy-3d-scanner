@@ -86,6 +86,8 @@ final class MacLinkClient {
 
     /// Se o Mac conectado sabe rodar o protótipo híbrido (Studio com protocolo 5 ou mais novo).
     var canProcessHybrid: Bool { isConnected && peerVersion >= 5 }
+    /// Se o Mac conectado deixa escolher as poses do protótipo híbrido (COLMAP ou Swift; protocolo 6).
+    var canChooseHybridPoses: Bool { isConnected && peerVersion >= 6 }
 
     enum RestoreError: LocalizedError {
         case notConnected, outdatedMac, busy

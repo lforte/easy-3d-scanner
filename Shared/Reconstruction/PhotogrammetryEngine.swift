@@ -44,6 +44,8 @@ nonisolated struct ReconstructionRequest: Codable, Sendable, Equatable {
     var engine: ReconstructionEngine? = nil
     /// Protótipo híbrido: mantém só a parte de cima (cabeça). `nil` = sim.
     var hybridHeadOnly: Bool? = nil
+    /// Protótipo híbrido: de onde vêm as poses no Mac. `nil` = COLMAP. Protocolo 6 ou mais novo.
+    var hybridPoses: HybridPoseSource? = nil
     /// Gera máscaras com IA (Vision) para isolar o objeto do fundo. Obrigatório no turntable.
     var useAIMasking: Bool { mode == .turntable }
 }
@@ -52,6 +54,16 @@ nonisolated struct ReconstructionRequest: Codable, Sendable, Equatable {
 nonisolated enum ReconstructionEngine: String, Codable, Sendable {
     /// Protótipo híbrido: poses pelo COLMAP + profundidade TrueDepth (TSDF em Metal) + textura nivelada.
     case hybrid
+}
+
+/// Fonte das poses do protótipo híbrido no Mac.
+nonisolated enum HybridPoseSource: String, Codable, Sendable, CaseIterable, Identifiable {
+    /// COLMAP (executável instalado pelo Homebrew).
+    case colmap
+    /// `DepthPoseSolver`: o mesmo código Swift que roda no iPhone.
+    case swift
+    var id: String { rawValue }
+    var title: String { self == .colmap ? "COLMAP" : "Swift (igual ao iPhone)" }
 }
 
 /// Eventos emitidos durante a reconstrução.

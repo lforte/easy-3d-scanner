@@ -22,6 +22,10 @@ nonisolated struct SfMPoses: Sendable {
     var meanReprojectionError: Double?
     /// Pontos 3D da reconstrução esparsa.
     var pointCount = 0
+    /// Translações já em metros (poses calculadas com a própria profundidade TrueDepth): sem ajuste de escala.
+    var isMetric = false
+    /// Descrição da fonte das poses, para o relatório (ex.: "COLMAP", "ORB + ICP no aparelho").
+    var source: String?
 }
 
 // MARK: - Escala pela profundidade

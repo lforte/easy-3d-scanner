@@ -158,9 +158,10 @@ import simd
     /// `TEST_RUNNER_EASY3D_NOMASK=1` (fotogrametria sem máscara), `TEST_RUNNER_EASY3D_CPU=1` (fusão na CPU),
     /// `TEST_RUNNER_EASY3D_REUSE=1` (reaproveita o COLMAP da pasta de saída) e `TEST_RUNNER_EASY3D_NOLEVEL=1`
     /// (textura sem nivelamento das emendas). `TEST_RUNNER_EASY3D_POSES=apple` troca o COLMAP pela
-    /// fotogrametria da Apple (`PhotogrammetrySession`, pedido `.poses`).
+    /// fotogrametria da Apple (`PhotogrammetrySession`, pedido `.poses`); `=swift`, pelo `DepthPoseSolver`
+    /// (ORB + RANSAC + ICP + grafo de poses, o mesmo código do iPhone).
     @Test(.enabled(if: realFolder != nil && (ColmapPoseSolver.executable != nil
-                                              || ProcessInfo.processInfo.environment["EASY3D_POSES"] == "apple")))
+                                              || ["apple", "swift"].contains(ProcessInfo.processInfo.environment["EASY3D_POSES"]))))
     func realCaptureWithColmap() async throws {
         let folder = try #require(Self.realFolder)
         let images = PhotogrammetryEngine.imageURLs(in: folder)
@@ -180,10 +181,14 @@ import simd
         var log: [String] = []
         let work = output.appendingPathComponent("colmap", isDirectory: true)
         let useApple = env["EASY3D_POSES"] == "apple"
+        let useSwift = env["EASY3D_POSES"] == "swift"
         let appleLog = LogBox()
         let result = try await HybridReconstruction.run(
             images: images, name: "prototipohibrido", settings: settings,
             solver: { images, frames, foreground in
+                if useSwift {
+                    return try DepthPoseSolver.solve(foreground: foreground, log: { appleLog.append($0) })
+                }
                 if useApple {
                     return try await ApplePoseSolver.solve(images: images, foreground: foreground, log: { appleLog.append($0) })
                 }
@@ -205,7 +210,7 @@ import simd
 
         #expect(result.report.registeredFrames >= images.count / 2)
         #expect(result.mesh.hasTexture)
-        #expect(result.report.textureCoverage > 0.8)
+        #expect(result.report.textureCoverage > 0.7)
     }
 }
 

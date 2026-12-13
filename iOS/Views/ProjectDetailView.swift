@@ -21,6 +21,10 @@ struct ProjectDetailView: View {
     @State private var hasDepthPhotos = false
     /// Protótipo híbrido: só a parte de cima (cabeça) ou o objeto inteiro.
     @AppStorage("hybridPrototypeHeadOnly") private var hybridHeadOnly = true
+    /// Protótipo híbrido no Mac: de onde vêm as poses (COLMAP ou o mesmo código Swift do iPhone).
+    @AppStorage("hybridPrototypeMacPoses") private var hybridMacPoses = HybridPoseSource.colmap
+    /// Relatório do protótipo híbrido (tempos de cada etapa), mostrado ao terminar.
+    @State private var hybridReport: HybridReportText?
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -44,6 +48,23 @@ struct ProjectDetailView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Renomear", systemImage: "pencil") { renaming = project }
                 }
+                if let text = try? String(contentsOf: hybridReportURL(project), encoding: .utf8) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Relatório do protótipo", systemImage: "stopwatch") {
+                            hybridReport = HybridReportText(lines: text.components(separatedBy: "\n"))
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $hybridReport) { report in
+            NavigationStack {
+                List(report.lines.indices, id: \.self) { i in
+                    Text(report.lines[i]).font(report.lines[i].hasPrefix("Total") ? .headline : .footnote)
+                }
+                .navigationTitle("Protótipo híbrido")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("OK") { hybridReport = nil } }
             }
         }
         .renameProjectAlert($renaming)
@@ -139,7 +160,7 @@ struct ProjectDetailView: View {
                     } label: {
                         Label("Protótipo híbrido neste aparelho", systemImage: "testtube.2")
                     }
-                    .disabled(!hasDepthPhotos || !ApplePoseSolver.isSupported)
+                    .disabled(!hasDepthPhotos)
                     if macLink.isConnected {
                         Button {
                             start(project, remote: true, hybrid: true)
@@ -147,6 +168,11 @@ struct ProjectDetailView: View {
                             Label("Protótipo híbrido (Mac)", systemImage: "desktopcomputer")
                         }
                         .disabled(!hasDepthPhotos || !macLink.canProcessHybrid)
+                        if macLink.canChooseHybridPoses {
+                            Picker("Poses no Mac", selection: $hybridMacPoses) {
+                                ForEach(HybridPoseSource.allCases) { Text($0.title).tag($0) }
+                            }
+                        }
                     } else {
                         Button {
                             showMacLink = true
@@ -177,18 +203,28 @@ struct ProjectDetailView: View {
     private var hybridFootnote: String {
         if !hasDepthPhotos { return "Precisa de fotos com profundidade (modo TrueDepth)." }
         var notes: [String] = []
-        if !ApplePoseSolver.isSupported {
-            notes.append("Neste aparelho: indisponível (a fotogrametria da Apple, usada aqui no lugar do COLMAP, não é suportada sem LiDAR).")
-        }
         if macLink.isConnected && !macLink.canProcessHybrid {
             notes.append("No Mac: atualize o Easy 3D Scanner Studio para a versão com o protótipo híbrido.")
         }
-        notes.append("Protótipo: posições da câmera por fotogrametria (COLMAP no Mac) + profundidade TrueDepth fundida na GPU (TSDF) + textura da melhor foto com emendas niveladas. O modelo híbrido substitui o modelo deste projeto; o processamento normal continua igual.")
+        notes.append("Protótipo: posições da câmera pelos pontos de interesse casados entre todas as fotos + profundidade TrueDepth (neste aparelho e no Mac com \"Swift\"; ou COLMAP no Mac), fusão na GPU (TSDF) e textura da melhor foto com emendas niveladas. Ao terminar mostra o tempo de cada etapa. O modelo híbrido substitui o modelo deste projeto; o processamento normal continua igual.")
         return notes.joined(separator: "\n")
     }
 
-    /// Protótipo híbrido no próprio aparelho: poses pela fotogrametria da Apple (o COLMAP só existe no
-    /// Mac), fusão TSDF em Metal e textura. Salva o modelo como OBJ texturizado.
+    /// Relatório do protótipo híbrido gravado no projeto.
+    private func hybridReportURL(_ project: ScanProject) -> URL {
+        library.modelFolder(for: project).appendingPathComponent("relatorio_hibrido.txt")
+    }
+
+    /// Mostra e grava no projeto o relatório do protótipo híbrido.
+    private func presentHybridReport(_ lines: [String], for project: ScanProject) {
+        try? FileManager.default.createDirectory(at: library.modelFolder(for: project), withIntermediateDirectories: true)
+        try? lines.joined(separator: "\n").write(to: hybridReportURL(project), atomically: true, encoding: .utf8)
+        hybridReport = HybridReportText(lines: lines)
+    }
+
+    /// Protótipo híbrido no próprio aparelho: poses em Swift (`DepthPoseSolver`, sem a fotogrametria da
+    /// Apple, que exige LiDAR, e sem o COLMAP, que só existe no Mac), fusão TSDF em Metal e textura.
+    /// Salva o modelo como OBJ texturizado e mostra o tempo de cada etapa.
     private func startHybridPrototype(_ project: ScanProject) {
         errorMessage = nil
         log.removeAll()
@@ -208,8 +244,10 @@ struct ProjectDetailView: View {
             defer { continuation.finish() }
             return try await HybridReconstruction.run(
                 images: images, name: "modelo", settings: settings,
-                solver: { images, _, foreground in
-                    try await ApplePoseSolver.solve(images: images, foreground: foreground)
+                solver: { _, _, foreground in
+                    try DepthPoseSolver.solve(foreground: foreground, progress: { f, s in
+                        continuation.yield((0.08 + 0.45 * f, s))
+                    })
                 },
                 textureFolder: textureFolder) { f, s in continuation.yield((f, s)) }
         }
@@ -218,10 +256,11 @@ struct ProjectDetailView: View {
             do {
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 progress.cancel()
-                log.append(contentsOf: result.report.summary.split(separator: "\n").map(String.init))
-                log.append(contentsOf: result.report.messages)
                 let current = library.projects.first { $0.id == project.id } ?? project
                 _ = try library.storeTexturedMesh(result.mesh, in: current)
+                let lines = ["Neste aparelho (\(UIDevice.current.name))"] + result.report.timingLines + [""]
+                    + result.report.summary.split(separator: "\n").map(String.init) + result.report.messages
+                presentHybridReport(lines, for: current)
             } catch is CancellationError {
             } catch {
                 errorMessage = error.localizedDescription
@@ -248,6 +287,7 @@ struct ProjectDetailView: View {
         if hybrid {
             request.engine = .hybrid
             request.hybridHeadOnly = hybridHeadOnly
+            if macLink.canChooseHybridPoses { request.hybridPoses = hybridMacPoses }
         }
         let stream = remote
             ? macLink.reconstructRemotely(projectID: project.id, name: project.name, createdAt: project.createdAt,
@@ -268,6 +308,12 @@ struct ProjectDetailView: View {
                         var p = project
                         p.modelFile = url.lastPathComponent
                         library.save(p)
+                        if hybrid {
+                            // Tempos e números vieram nas mensagens do Mac
+                            let times = log.filter { $0.hasPrefix("Tempo – ") }.map { String($0.dropFirst(8)) }
+                            let rest = log.filter { !$0.hasPrefix("Tempo – ") }
+                            presentHybridReport(["No Mac (\(macLink.connectedName ?? "Studio"))"] + times + [""] + rest, for: p)
+                        }
                     }
                 }
             } catch is CancellationError {
@@ -310,4 +356,10 @@ extension View {
     func renameProjectAlert(_ project: Binding<ScanProject?>) -> some View {
         modifier(RenameProjectAlert(project: project))
     }
+}
+
+/// Linhas do relatório do protótipo híbrido (para a folha mostrada ao terminar).
+struct HybridReportText: Identifiable {
+    let id = UUID()
+    var lines: [String]
 }

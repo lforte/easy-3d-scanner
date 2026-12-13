@@ -21,6 +21,47 @@ import simd
         #expect(again != ReconstructionRequest(mode: .trueDepth, quality: .full)) // mudar o motor reprocessa
     }
 
+    /// O ajuste por reprojeção recupera poses perturbadas (câmeras em volta de uma "cabeça" de pontos).
+    @Test func reprojectionAdjustmentRecoversPoses() {
+        let k = PinholeIntrinsics(fx: 440, fy: 440, cx: 320, cy: 240)
+        var rng = SystemRandomNumberGenerator()
+        let center = SIMD3<Float>(0, 0, 0.4)
+        let points = (0..<300).map { _ -> SIMD3<Float> in
+            let d = simd_normalize(SIMD3<Float>(.random(in: -1...1, using: &rng), .random(in: -1...1, using: &rng), -abs(.random(in: 0.2...1, using: &rng))))
+            return center + d * 0.09
+        }
+        // Câmeras girando em volta do centro (câmera → mundo)
+        let truth: [simd_float4x4] = (0..<6).map { n in
+            let q = simd_quatf(angle: Float(n) * 0.08, axis: SIMD3(0, 1, 0))
+            let rotation = simd_float3x3(q)
+            return simd_float4x4(rotation: rotation, translation: center - rotation * center)
+        }
+        var observations: [ReprojectionAdjustment.Observation] = []
+        for a in truth.indices {
+            for b in truth.indices where a != b {
+                for p in points {
+                    let ca = truth[a].rigidInverse.transformPoint(p), cb = truth[b].rigidInverse.transformPoint(p)
+                    guard ca.z > 0.1, cb.z > 0.1 else { continue }
+                    observations.append(.init(source: a, target: b, point: ca, pixel: k.project(cb)))
+                }
+            }
+        }
+        var poses = truth
+        for n in 1..<poses.count {
+            let noise = simd_float4x4(rotation: simd_float3x3(simd_quatf(angle: 0.02, axis: simd_normalize(SIMD3(1, 2, 3)))),
+                                      translation: SIMD3(0.004, -0.003, 0.002))
+            poses[n] = noise * poses[n]
+        }
+        let report = ReprojectionAdjustment.adjust(poses: &poses, intrinsics: Array(repeating: k, count: poses.count),
+                                                   observations: observations)
+        #expect(report.finalMedian < 0.05)
+        for n in poses.indices {
+            let e = truth[n].rigidInverse * poses[n]
+            #expect(simd_quatf(e.upperLeft3x3).angle * 180 / .pi < 0.05)
+            #expect(simd_length(e.translation) < 0.0005)
+        }
+    }
+
     /// O USDZ gravado pelo Mac volta a ser lido pelo carregador do app com a textura e as UVs.
     @Test func usdzRoundTripKeepsTexture() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("usdz-\(UUID().uuidString)")
@@ -74,6 +115,7 @@ import simd
         let usdz = output.appendingPathComponent("modelo.usdz")
         var request = ReconstructionRequest(mode: .trueDepth, quality: .full)
         request.engine = .hybrid
+        if ProcessInfo.processInfo.environment["EASY3D_POSES"] == "swift" { request.hybridPoses = .swift }
         let start = Date()
         var messages: [String] = []
         var completed: URL?

@@ -3,7 +3,8 @@ import Foundation
 
 /// Protótipo híbrido rodando no Studio (Mac), pedido pelo iPhone com `ReconstructionRequest.engine == .hybrid`.
 ///
-/// Etapas: poses pelo COLMAP (se instalado; senão, ou se ele falhar, pela fotogrametria da Apple) →
+/// Etapas: poses pelo `DepthPoseSolver` (Swift, o mesmo código do iPhone) quando o pedido escolhe
+/// `.swift`; senão pelo COLMAP (se instalado; senão, ou se ele falhar, pela fotogrametria da Apple) →
 /// escala pela profundidade TrueDepth → fusão TSDF em Metal → textura nivelada → USDZ. O USDZ volta
 /// ao iPhone exatamente como o modelo de um trabalho normal.
 nonisolated enum HybridStudioEngine {
@@ -34,8 +35,15 @@ nonisolated enum HybridStudioEngine {
                     let result = try await HybridReconstruction.run(
                         images: images, name: "modelo", settings: settings,
                         solver: { images, frames, foreground in
-                            try await solvePoses(images: images, frames: frames, foreground: foreground,
-                                                 colmapFolder: colmapFolder) { continuation.yield(.message($0)) }
+                            if request.hybridPoses == .swift {
+                                continuation.yield(.message("Poses em Swift (o mesmo código do iPhone)"))
+                                return try DepthPoseSolver.solve(foreground: foreground,
+                                                                 log: { continuation.yield(.message($0)) }) { f, s in
+                                    continuation.yield(.progress(fraction: 0.08 + 0.45 * f, stage: s, remaining: nil))
+                                }
+                            }
+                            return try await solvePoses(images: images, frames: frames, foreground: foreground,
+                                                        colmapFolder: colmapFolder) { continuation.yield(.message($0)) }
                         },
                         textureFolder: textureFolder) { fraction, stage in
                             continuation.yield(.progress(fraction: fraction, stage: stage, remaining: nil))
@@ -50,6 +58,7 @@ nonisolated enum HybridStudioEngine {
                     if !result.report.messages.isEmpty { text += "\n" + result.report.messages.joined(separator: "\n") }
                     try? text.write(to: workFolder.appendingPathComponent("relatorio.txt"), atomically: true, encoding: .utf8)
                     for line in result.report.summary.split(separator: "\n") { continuation.yield(.message(String(line))) }
+                    for line in result.report.timingLines { continuation.yield(.message("Tempo – " + line)) }
                     for line in result.report.messages { continuation.yield(.message(line)) }
                     // As fotos exportadas para o COLMAP só servem durante o cálculo
                     try? fm.removeItem(at: colmapFolder.appendingPathComponent("images"))

@@ -34,6 +34,10 @@ nonisolated struct HybridReport: Sendable {
     var scaleSamples = 0
     /// A escala veio da consistência da profundidade entre fotos (fonte de poses sem pontos 3D).
     var scaleFromDepthConsistency = false
+    /// As poses já vieram em metros (ORB + ICP na profundidade): a escala não foi ajustada.
+    var metricPoses = false
+    /// Fonte das poses (COLMAP, fotogrametria da Apple, ORB + ICP no aparelho).
+    var poseSource: String?
     /// Desvio entre a profundidade TrueDepth e a superfície fundida (mediana, metros): mede se as
     /// poses da fotogrametria + escala casam com a profundidade.
     var depthResidual: Float?
@@ -45,13 +49,27 @@ nonisolated struct HybridReport: Sendable {
 
     var totalSeconds: Double { stageTimes.reduce(0) { $0 + $1.seconds } }
 
+    /// Tempo total e de cada etapa, uma linha por etapa (para mostrar na tela).
+    var timingLines: [String] {
+        [String(format: "Total: %.1f s", totalSeconds)] + stageTimes.map { String(format: "%@: %.1f s", $0.stage, $0.seconds) }
+    }
+
     var summary: String {
         var lines: [String] = []
-        lines.append("Fotos: \(frameCount) (com profundidade: \(framesWithDepth), registradas pela fotogrametria: \(registeredFrames))")
-        var sfm = "Fotogrametria: \(sfmPoints) pontos 3D"
-        if let e = reprojectionError { sfm += String(format: ", erro de reprojeção médio %.2f px", e) }
-        lines.append(sfm)
-        if scaleFromDepthConsistency {
+        lines.append("Fotos: \(frameCount) (com profundidade: \(framesWithDepth), com pose: \(registeredFrames))")
+        if metricPoses {
+            if let e = reprojectionError {
+                lines.append(String(format: "Pontos de interesse: %d observações, erro de reprojeção mediano %.2f px", sfmPoints, e))
+            }
+        } else {
+            var sfm = "Fotogrametria: \(sfmPoints) pontos 3D"
+            if let e = reprojectionError { sfm += String(format: ", erro de reprojeção médio %.2f px", e) }
+            lines.append(sfm)
+        }
+        if let poseSource { lines.append("Poses: \(poseSource)") }
+        if metricPoses {
+            lines.append("Escala: poses já em metros (calculadas com a profundidade TrueDepth)")
+        } else if scaleFromDepthConsistency {
             lines.append(String(format: "Escala: ×%.3f pela consistência da profundidade (erro médio %.1f mm em %d pares de fotos)",
                                 scale, scaleSpread * 1000, scaleSamples))
         } else {
@@ -138,15 +156,19 @@ nonisolated enum HybridReconstruction {
         lap("Leitura")
 
         // 2. Poses pela fotogrametria + escala pela profundidade
-        progress(0.08, "Calculando as posições da câmera (fotogrametria)")
+        progress(0.08, "Calculando as posições da câmera")
         let sfm = try await solver(images, frames, foreground)
         report.registeredFrames = sfm.poses.compactMap { $0 }.count
         report.sfmPoints = sfm.pointCount
         report.reprojectionError = sfm.meanReprojectionError
         guard report.registeredFrames >= 3 else { throw HybridReconstructionError.tooFewPoses(report.registeredFrames) }
-        lap("Fotogrametria")
+        lap("Poses")
+        report.poseSource = sfm.source
         let fit: SfMScale.Fit
-        if sfm.observations.allSatisfy(\.isEmpty) {
+        if sfm.isMetric {
+            fit = SfMScale.Fit(scale: 1, spread: 0, inliers: 0, samples: 0)
+            report.metricPoses = true
+        } else if sfm.observations.allSatisfy(\.isEmpty) {
             // Fonte de poses sem pontos 3D (fotogrametria da Apple): ela usa a profundidade, mas a escala
             // saiu 5–10% maior na captura real; ajusta pela consistência da profundidade entre fotos.
             guard let f = SfMScale.fitByDepthConsistency(poses: sfm.poses, frames: foreground) else {

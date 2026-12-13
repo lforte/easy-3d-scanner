@@ -17,7 +17,8 @@ nonisolated enum ScanLink {
     /// 3: sincronização dos trabalhos ao conectar (`sync`), nos dois sentidos.
     /// 4: restaurar/baixar trabalhos do Mac para o aparelho (`jobList`, `download`).
     /// 5: protótipo híbrido no Mac (`ReconstructionRequest.engine`).
-    static let protocolVersion = 5
+    /// 6: escolha das poses do protótipo híbrido no Mac (`ReconstructionRequest.hybridPoses`).
+    static let protocolVersion = 6
 
     static func parameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
