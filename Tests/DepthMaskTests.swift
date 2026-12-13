@@ -150,6 +150,7 @@ struct ReprocessCaptureTests {
 
         // Copia fotos e gravidade (a máscara antiga fica de fora) e gera as máscaras novas
         var faces = 0, masks = 0
+        var lastHead: HeadRegion?
         let photos = PhotogrammetryEngine.imageURLs(in: source)
         for (i, photo) in photos.enumerated() {
             let dest = images.appendingPathComponent(photo.lastPathComponent)
@@ -159,14 +160,19 @@ struct ReprocessCaptureTests {
                 try FileManager.default.copyItem(at: gravity, to: GravityInfo.sidecarURL(forImage: dest))
             }
             guard let src = CGImageSourceCreateWithURL(dest as CFURL, nil) else { continue }
-            if DepthMask.detectHead(in: src) != nil { faces += 1 }
-            if let png = DepthMask.photoMaskPNG(source: src, settings: DepthFilterSettings()) {
+            // Como no iPhone: sem rosto nesta foto, vale o da foto anterior
+            let detected = DepthMask.detectHead(in: src)
+            if detected != nil { faces += 1 }
+            if let png = DepthMask.photoMaskPNG(source: src, settings: DepthFilterSettings(), head: .some(detected),
+                                                fallbackHead: lastHead) {
                 try png.write(to: DepthMask.sidecarURL(forImage: dest))
                 masks += 1
-                if i % 30 == 0 { try png.write(to: previews.appendingPathComponent(photo.deletingPathExtension().lastPathComponent + "_mask.png")) }
+                if i % 30 == 0 || i == 121 || i == 61 { try png.write(to: previews.appendingPathComponent(photo.deletingPathExtension().lastPathComponent + "_mask.png")) }
             }
+            if let detected { lastHead = detected }
         }
         print("REPROCESS fotos=\(photos.count) rostos=\(faces) mascaras=\(masks)")
+        if env["EASY3D_MASKS_ONLY"] != nil { return }
 
         let model = out.appendingPathComponent("modelo.usdz")
         var request = ReconstructionRequest(mode: .trueDepth)

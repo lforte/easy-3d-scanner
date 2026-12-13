@@ -3,6 +3,7 @@ import Observation
 import UIKit
 import CoreMotion
 import ImageIO
+import os
 
 /// Controla a câmera para os modos de fotogrametria "manuais":
 /// - órbita sem LiDAR (câmera traseira),
@@ -52,6 +53,8 @@ final class CameraCaptureController: NSObject {
     /// O modo "Só cabeça" está achando um rosto na prévia.
     private(set) var faceFound = false
     /// Ajustes do filtro no instante de cada disparo (`nil` = foto sem máscara).
+    /// Rosto da última foto em que o Vision o achou (para fotos de perfil, em que ele não acha).
+    @ObservationIgnored nonisolated private let lastPhotoHead = OSAllocatedUnfairLock<HeadRegion?>(initialState: nil)
     @ObservationIgnored private var pendingFilter: [(settings: DepthFilterSettings, range: DepthRange?)?] = []
 
     /// Configura a câmera e começa a pré-visualização.
@@ -65,6 +68,7 @@ final class CameraCaptureController: NSObject {
         }
 
         depthFilter.settings = depthFilterSettings
+        lastPhotoHead.withLock { $0 = nil } // rosto de outra captura não vale
         depthFilter.setMirrored(camera == .front)
         depthFilter.onRangeChange = { [weak self] range in self?.depthRange = range }
         depthFilter.onFaceChange = { [weak self] found in self?.faceFound = found }
@@ -207,12 +211,20 @@ final class CameraCaptureController: NSObject {
         guard let data, let folder else { return }
         photoCount += 1
         let url = folder.appendingPathComponent(String(format: "IMG_%04d.HEIC", photoCount))
+        let lastPhotoHead = lastPhotoHead
         Task.detached(priority: .utility) {
             try? data.write(to: url)
             try? gravity?.save(forImage: url)
-            if let filter, let source = CGImageSourceCreateWithData(data as CFData, nil),
-               let mask = DepthMask.photoMaskPNG(source: source, settings: filter.settings, fallback: filter.range) {
-                try? mask.write(to: DepthMask.sidecarURL(forImage: url), options: .atomic)
+            if let filter, let source = CGImageSourceCreateWithData(data as CFData, nil) {
+                let head = filter.settings.headOnly ? DepthMask.detectHead(in: source) : nil
+                let previous = lastPhotoHead.withLock { current -> HeadRegion? in
+                    defer { if let head { current = head } }
+                    return current
+                }
+                if let mask = DepthMask.photoMaskPNG(source: source, settings: filter.settings, fallback: filter.range,
+                                                     head: .some(head), fallbackHead: previous) {
+                    try? mask.write(to: DepthMask.sidecarURL(forImage: url), options: .atomic)
+                }
             }
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()

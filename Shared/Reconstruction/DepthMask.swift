@@ -48,6 +48,11 @@ nonisolated struct HeadRegion: Sendable, Equatable {
     var faceBox: CGRect
     /// Orientação EXIF que deixa a imagem bruta em pé (a mesma passada ao Vision).
     var orientation: CGImagePropertyOrientation
+    /// Inclinação da cabeça no plano da imagem (radianos, como o Vision devolve; 0 = reta).
+    var roll: Float = 0
+
+    /// Sinal da inclinação do Vision na imagem em pé com y para baixo (conferido com fotos reais).
+    static let rollSign: Float = 1
 
     /// A orientação troca largura e altura?
     var transposes: Bool { [.left, .right, .leftMirrored, .rightMirrored].contains(orientation) }
@@ -71,27 +76,52 @@ nonisolated struct HeadRegion: Sendable, Equatable {
     struct Geometry {
         var uprightWidth: Float, uprightHeight: Float
         var centerX: Float, faceTop: Float, faceBottom: Float, faceWidth: Float, faceHeight: Float
+        var cosRoll: Float = 1, sinRoll: Float = 0
 
         /// Linha de corte: um pouco abaixo do queixo.
-        var cutY: Float { faceBottom + 0.15 * faceHeight }
-        /// Meia largura máxima da cabeça (orelhas, cabelo e um pouco de inclinação).
-        var halfWidth: Float { 0.9 * max(faceWidth, faceHeight) }
+        var cutY: Float { faceBottom + 0.1 * faceHeight }
 
-        /// Pixel dentro da faixa permitida (acima do corte e perto do rosto na horizontal)?
-        func allowed(_ x: Float, _ y: Float) -> Bool { y <= cutY && abs(x - centerX) <= halfWidth }
+        /// Desfaz a inclinação da cabeça: gira o ponto em torno do centro do rosto,
+        /// para que "abaixo do queixo" siga o eixo da cabeça e não o da imagem.
+        func straight(_ x: Float, _ y: Float) -> (Float, Float) {
+            let cy = (faceTop + faceBottom) / 2
+            let px = x - centerX, py = y - cy
+            return (centerX + px * cosRoll + py * sinRoll, cy - px * sinRoll + py * cosRoll)
+        }
+
+        /// Pixel dentro da região da cabeça? Sem limite para cima (o fundo já sai pela distância, e olhando
+        /// para baixo o alto da cabeça fica bem acima do rosto); da altura dos olhos até o queixo a largura
+        /// estreita (olhando para baixo, os ombros ficam na altura do queixo); abaixo do queixo, só o pescoço.
+        func allowed(_ x0: Float, _ y0: Float) -> Bool {
+            let (x, y) = straight(x0, y0)
+            guard y <= cutY else { return false }
+            let eyes = faceTop + 0.5 * faceHeight
+            let half: Float
+            if y <= eyes {
+                half = 0.85 * faceWidth
+            } else if y <= faceBottom {
+                let t = (y - eyes) / max(1, faceBottom - eyes)
+                half = (0.85 - 0.35 * t) * faceWidth
+            } else {
+                half = 0.35 * faceWidth
+            }
+            return abs(x - centerX) <= half
+        }
 
         /// Calota do alto da cabeça (cabelo, que o TrueDepth mede mal): metade de cima de uma elipse
         /// que vai de ~0,55 rosto acima do topo do retângulo até a altura dos olhos.
-        func hair(_ x: Float, _ y: Float) -> Bool {
+        func hair(_ x0: Float, _ y0: Float) -> Bool {
+            let (x, y) = straight(x0, y0)
             guard y < faceTop + 0.35 * faceHeight else { return false }
             let cy = faceTop + 0.2 * faceHeight
-            let dx = (x - centerX) / (0.62 * faceWidth), dy = (y - cy) / (0.75 * faceHeight)
+            let dx = (x - centerX) / (0.56 * faceWidth), dy = (y - cy) / (0.7 * faceHeight)
             return dx * dx + dy * dy <= 1
         }
 
         /// Miolo do rosto: semente para escolher a parte conectada que é a cabeça.
-        func seed(_ x: Float, _ y: Float) -> Bool {
-            abs(x - centerX) < 0.25 * faceWidth && y > faceTop + 0.2 * faceHeight && y < faceBottom - 0.2 * faceHeight
+        func seed(_ x0: Float, _ y0: Float) -> Bool {
+            let (x, y) = straight(x0, y0)
+            return abs(x - centerX) < 0.25 * faceWidth && y > faceTop + 0.2 * faceHeight && y < faceBottom - 0.2 * faceHeight
         }
     }
 
@@ -100,17 +130,19 @@ nonisolated struct HeadRegion: Sendable, Equatable {
         let x0 = Float(faceBox.minX) * uw, x1 = Float(faceBox.maxX) * uw
         let top = (1 - Float(faceBox.maxY)) * uh, bottom = (1 - Float(faceBox.minY)) * uh
         return Geometry(uprightWidth: uw, uprightHeight: uh, centerX: (x0 + x1) / 2, faceTop: top, faceBottom: bottom,
-                        faceWidth: x1 - x0, faceHeight: bottom - top)
+                        faceWidth: x1 - x0, faceHeight: bottom - top,
+                        cosRoll: cos(roll * Self.rollSign), sinRoll: sin(roll * Self.rollSign))
     }
 
     /// Detecta o maior rosto da imagem (Vision, no aparelho, sem rede).
     static func detect(handler: VNImageRequestHandler, orientation: CGImagePropertyOrientation) -> HeadRegion? {
         let request = VNDetectFaceRectanglesRequest()
+        request.revision = VNDetectFaceRectanglesRequestRevision3 // traz a inclinação (roll)
         guard (try? handler.perform([request])) != nil,
               let face = request.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height
                                                     < $1.boundingBox.width * $1.boundingBox.height }),
               face.confidence > 0.5 else { return nil }
-        return HeadRegion(faceBox: face.boundingBox, orientation: orientation)
+        return HeadRegion(faceBox: face.boundingBox, orientation: orientation, roll: face.roll?.floatValue ?? 0)
     }
 
     static func detect(in image: CGImage, orientation: CGImagePropertyOrientation) -> HeadRegion? {
@@ -388,9 +420,12 @@ nonisolated enum DepthMask {
     /// Gera a máscara (PNG) de uma foto com profundidade embutida. No automático, a faixa é calculada
     /// na própria foto; `fallback` é usada se não der. Devolve `nil` se a foto não tem profundidade
     /// ou se a máscara sairia vazia (então a foto vai inteira).
-    static func photoMaskPNG(source: CGImageSource, settings: DepthFilterSettings, fallback: DepthRange? = nil) -> Data? {
+    /// - Parameter fallbackHead: rosto de uma foto vizinha, usado se o Vision não achar o rosto nesta
+    ///   (perfil, rosto virado): sem ele, o tronco voltaria para a máscara.
+    static func photoMaskPNG(source: CGImageSource, settings: DepthFilterSettings, fallback: DepthRange? = nil,
+                             head detected: HeadRegion?? = nil, fallbackHead: HeadRegion? = nil) -> Data? {
         guard let depth = embeddedDepth(source) else { return nil }
-        let head = settings.headOnly ? detectHead(in: source) : nil
+        let head = settings.headOnly ? ((detected ?? detectHead(in: source)) ?? fallbackHead) : nil
         return depth.values.withUnsafeBufferPointer { buf -> Data? in
             guard let range = settings.range(depth: buf, width: depth.width, height: depth.height, fallback: fallback) else { return nil }
             let mask = makeMask(depth: buf, width: depth.width, height: depth.height, range: range, head: head)
