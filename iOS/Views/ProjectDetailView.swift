@@ -243,8 +243,8 @@ struct ProjectDetailView: View {
         let images = PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project))
         var settings = HybridSettings()
         settings.keepTopHeight = hybridHeadOnly ? 0.28 : nil
-        // Volume e atlas menores no aparelho (memória)
-        settings.maxVoxels = 3_000_000
+        // Mesmo volume do Mac (4 milhões de voxels, ~48 MB na GPU): o teste no iPhone 17 não teve
+        // problema de memória e a malha fica com o mesmo detalhe. O atlas é o mesmo do Mac.
         settings.texture.maxAtlasSide = 4096
         let textureFolder = FileManager.default.temporaryDirectory.appendingPathComponent("hibrido-\(UUID().uuidString)")
         let (stream, continuation) = AsyncStream<(Double, String)>.makeStream()
