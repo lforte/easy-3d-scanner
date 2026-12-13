@@ -37,8 +37,11 @@ nonisolated enum PoseGraphOptimizer {
         var huber: Float = 0.004
         /// Erro RMS acima do qual uma ligação de laço é considerada falsa.
         var maxLoopRMSE: Float = 0.006
-        /// Idem para ligações sequenciais (mais tolerante: só remove as claramente erradas).
-        var maxSequentialRMSE: Float = 0.01
+        /// Idem para ligações sequenciais.
+        var maxSequentialRMSE: Float = 0.006
+        /// Acima disso a ligação sai mesmo que seja a única a ligar duas partes: as fotos do lado
+        /// menor são descartadas (melhor um buraco do que um rosto duplicado).
+        var maxBridgeRMSE: Float = 0.012
         var pruneRounds = 3
     }
 
@@ -48,19 +51,24 @@ nonisolated enum PoseGraphOptimizer {
         /// Ligações removidas por erro alto (laços falsos ou ICP que caiu num mínimo local).
         var removedLoops: Int
         var keptLoops: Int
+        /// Fotos mantidas (maior parte que continua ligada depois da poda).
+        var kept: [Bool]
     }
 
     /// Otimiza `poses` (câmera → mundo) no lugar. `fixed` é o índice da pose mantida parada.
     static func optimize(poses: inout [simd_float4x4], edges input: [PoseGraphEdge], fixed: Int = 0,
                          parameters p: Parameters = Parameters()) -> Report {
         var edges = input
+        var fixed = fixed
+        var kept = [Bool](repeating: true, count: poses.count)
         let initial = rmse(poses: poses, edges: edges)
         var removed = 0
         for round in 0...p.pruneRounds {
             solve(poses: &poses, edges: edges, fixed: fixed, parameters: p)
             guard round < p.pruneRounds else { break }
             // Ligações com erro alto, da pior para a melhor. Uma ligação sequencial também pode estar
-            // errada (o ICP cai num mínimo local); só é mantida se for a única que liga as duas partes.
+            // errada (o ICP cai num mínimo local). Uma ligação que separaria o grafo só sai se o erro
+            // for claramente de ligação errada (`maxBridgeRMSE`).
             let ranked = edges.indices
                 .filter { edges[$0].isICP }
                 .map { (index: $0, error: edgeRMSE(edges[$0], poses: poses)) }
@@ -70,14 +78,25 @@ nonisolated enum PoseGraphOptimizer {
             for r in ranked {
                 let e = edges[r.index]
                 let key = SIMD2(Int32(e.i), Int32(e.j))
-                if isConnected(nodes: poses.count, edges: edges, removing: bad.union([key])) { bad.insert(key) }
+                if r.error > p.maxBridgeRMSE || componentCount(kept: kept, edges: edges, removing: bad.union([key])) == 1 {
+                    bad.insert(key)
+                }
             }
             guard !bad.isEmpty else { break }
             removed += bad.count
             edges.removeAll { bad.contains(SIMD2(Int32($0.i), Int32($0.j))) }
+            // Fica só com a maior parte ainda ligada
+            let labels = componentLabels(kept: kept, edges: edges)
+            var sizes = [Int: Int]()
+            for v in kept.indices where kept[v] { sizes[labels[v], default: 0] += 1 }
+            if sizes.count > 1, let main = sizes.max(by: { $0.value < $1.value })?.key {
+                for v in kept.indices where kept[v] && labels[v] != main { kept[v] = false }
+                edges.removeAll { !kept[$0.i] || !kept[$0.j] }
+                if !kept[fixed], let f = kept.firstIndex(of: true) { fixed = f }
+            }
         }
         return Report(initialRMSE: initial, finalRMSE: rmse(poses: poses, edges: edges),
-                      removedLoops: removed, keptLoops: edges.filter { !$0.isSequential && $0.isICP }.count)
+                      removedLoops: removed, keptLoops: edges.filter { !$0.isSequential && $0.isICP }.count, kept: kept)
     }
 
     private static func solve(poses: inout [simd_float4x4], edges: [PoseGraphEdge], fixed: Int, parameters p: Parameters) {
@@ -157,20 +176,25 @@ nonisolated enum PoseGraphOptimizer {
         }
     }
 
-    /// Se todas as fotos continuam ligadas sem as ligações `removing` (pares i, j).
-    static func isConnected(nodes: Int, edges: [PoseGraphEdge], removing: Set<SIMD2<Int32>>) -> Bool {
-        var parent = Array(0..<nodes)
+    /// Rótulo da parte conectada de cada foto mantida (só ligações do ICP).
+    static func componentLabels(kept: [Bool], edges: [PoseGraphEdge], removing: Set<SIMD2<Int32>> = []) -> [Int] {
+        var parent = Array(0..<kept.count)
         func find(_ x: Int) -> Int {
             var x = x
             while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }
             return x
         }
-        var components = nodes
-        for e in edges where e.isICP && !removing.contains(SIMD2(Int32(e.i), Int32(e.j))) {
+        for e in edges where e.isICP && kept[e.i] && kept[e.j] && !removing.contains(SIMD2(Int32(e.i), Int32(e.j))) {
             let a = find(e.i), b = find(e.j)
-            if a != b { parent[a] = b; components -= 1 }
+            if a != b { parent[a] = b }
         }
-        return components == 1
+        return kept.indices.map { find($0) }
+    }
+
+    /// Quantas partes desligadas as fotos mantidas formam sem as ligações `removing`.
+    static func componentCount(kept: [Bool], edges: [PoseGraphEdge], removing: Set<SIMD2<Int32>>) -> Int {
+        let labels = componentLabels(kept: kept, edges: edges, removing: removing)
+        return Set(kept.indices.filter { kept[$0] }.map { labels[$0] }).count
     }
 
     /// Erro RMS de uma ligação com as poses atuais (metros).

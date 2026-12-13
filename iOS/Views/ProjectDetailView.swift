@@ -21,6 +21,8 @@ struct ProjectDetailView: View {
     @State private var hasDepthPhotos = false
     /// Pipeline em teste: alinha só a parte de cima (cabeça) ou o objeto inteiro.
     @AppStorage("scannerPipelineHeadOnly") private var pipelineHeadOnly = true
+    /// Resultado da pipeline em teste (tempos por etapa), mostrado numa folha ao terminar.
+    @State private var pipelineOutcome: PipelineOutcome?
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -57,6 +59,7 @@ struct ProjectDetailView: View {
         }
         .onDisappear { job?.cancel() }
         .sheet(isPresented: $showMacLink) { MacLinkView() }
+        .sheet(item: $pipelineOutcome) { PipelineTimesView(outcome: $0) }
         .fullScreenCover(item: $addingPhotos) { project in
             CaptureContainerView(project: project, appending: true) { result in
                 library.finishAppendingPhotos(to: project, keep: result != nil)
@@ -176,6 +179,7 @@ struct ProjectDetailView: View {
         settings.texture.maxAtlasSide = 4096
         let textureFolder = FileManager.default.temporaryDirectory.appendingPathComponent("pipeline-\(UUID().uuidString)")
         let (stream, continuation) = AsyncStream<(Double, String)>.makeStream()
+        let started = Date()
         let work = Task.detached(priority: .userInitiated) { () throws -> ScannerPipelineResult in
             defer { continuation.finish() }
             return try ScannerPipeline.run(images: images, name: "modelo", settings: settings, textureFolder: textureFolder) { f, s in
@@ -189,8 +193,15 @@ struct ProjectDetailView: View {
                 progress.cancel()
                 log.append(contentsOf: result.report.summary.split(separator: "\n").map(String.init))
                 log.append(contentsOf: result.report.messages)
+                let saving = Date()
                 let current = library.projects.first { $0.id == project.id } ?? project
                 _ = try library.storeTexturedMesh(result.mesh, in: current)
+                // Tempos por etapa (para comparar iPhone × Mac): folha na tela e arquivo na pasta do modelo
+                let outcome = PipelineOutcome(report: result.report, saveSeconds: Date().timeIntervalSince(saving),
+                                              wallSeconds: Date().timeIntervalSince(started), device: PipelineOutcome.hardwareModel)
+                try? outcome.text.write(to: library.modelFolder(for: current).appendingPathComponent("tempos_pipeline.txt"),
+                                        atomically: true, encoding: .utf8)
+                pipelineOutcome = outcome
             } catch is CancellationError {
             } catch {
                 errorMessage = error.localizedDescription
@@ -274,4 +285,74 @@ extension View {
     func renameProjectAlert(_ project: Binding<ScanProject?>) -> some View {
         modifier(RenameProjectAlert(project: project))
     }
+}
+
+/// Tempos de uma execução da pipeline em teste.
+struct PipelineOutcome: Identifiable {
+    let id = UUID()
+    var report: ScannerPipelineReport
+    var saveSeconds: Double
+    /// Do toque no botão até o modelo salvo.
+    var wallSeconds: Double
+    var device: String
+
+    /// Identificador do modelo (ex.: "iPhone18,1"), para comparar aparelhos.
+    static var hardwareModel: String {
+        var info = utsname()
+        uname(&info)
+        let machine = withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return machine.isEmpty ? UIDevice.current.model : machine
+    }
+
+    var text: String {
+        var lines = ["Aparelho: \(device)"]
+        for t in report.stageTimes { lines.append(String(format: "%@: %.2f s", t.stage, t.seconds)) }
+        lines.append(String(format: "Salvar o modelo: %.2f s", saveSeconds))
+        lines.append(String(format: "Total: %.1f s", wallSeconds))
+        lines.append("")
+        lines.append(report.summary)
+        lines += report.messages
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Folha com o tempo total e por etapa da pipeline em teste.
+struct PipelineTimesView: View {
+    let outcome: PipelineOutcome
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("Total", value: seconds(outcome.wallSeconds))
+                        .font(.title3.bold())
+                    LabeledContent("Aparelho", value: outcome.device)
+                    LabeledContent("Fotos alinhadas", value: "\(outcome.report.registeredFrames) de \(outcome.report.frameCount)")
+                }
+                Section("Tempo por etapa") {
+                    ForEach(outcome.report.stageTimes.indices, id: \.self) { i in
+                        LabeledContent(outcome.report.stageTimes[i].stage, value: seconds(outcome.report.stageTimes[i].seconds))
+                    }
+                    LabeledContent("Salvar o modelo", value: seconds(outcome.saveSeconds))
+                }
+                Section("Detalhes") {
+                    ForEach(Array((outcome.report.summary.split(separator: "\n").filter { !$0.hasPrefix("  ") && !$0.hasPrefix("Total") }.map(String.init)
+                                   + outcome.report.messages).enumerated()), id: \.offset) {
+                        Text($0.element).font(.footnote)
+                    }
+                }
+            }
+            .navigationTitle("Pipeline 3D Scanner")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ShareLink(item: outcome.text) { Label("Compartilhar", systemImage: "square.and.arrow.up") }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("OK") { dismiss() } }
+            }
+        }
+    }
+
+    private func seconds(_ s: Double) -> String { String(format: "%.1f s", s) }
 }
