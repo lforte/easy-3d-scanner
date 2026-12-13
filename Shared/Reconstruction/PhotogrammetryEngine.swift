@@ -39,8 +39,19 @@ nonisolated struct ReconstructionRequest: Codable, Sendable, Equatable {
     var quality: ReconstructionQuality = .reduced
     /// Aumenta a sensibilidade a detalhes (objetos lisos / pouca textura).
     var highFeatureSensitivity = false
+    /// Motor usado no Mac. `nil` = fotogrametria da Apple (o normal). Protocolo ScanLink 5 ou mais novo:
+    /// um Studio antigo ignora o campo, por isso o iPhone só pede o híbrido a Macs com a versão 5.
+    var engine: ReconstructionEngine? = nil
+    /// Protótipo híbrido: mantém só a parte de cima (cabeça). `nil` = sim.
+    var hybridHeadOnly: Bool? = nil
     /// Gera máscaras com IA (Vision) para isolar o objeto do fundo. Obrigatório no turntable.
     var useAIMasking: Bool { mode == .turntable }
+}
+
+/// Motores de reconstrução do Studio.
+nonisolated enum ReconstructionEngine: String, Codable, Sendable {
+    /// Protótipo híbrido: poses pelo COLMAP + profundidade TrueDepth (TSDF em Metal) + textura nivelada.
+    case hybrid
 }
 
 /// Eventos emitidos durante a reconstrução.

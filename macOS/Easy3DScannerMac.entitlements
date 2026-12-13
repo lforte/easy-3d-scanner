@@ -10,5 +10,12 @@
 	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<!-- Protótipo híbrido (branch de teste): deixa o Studio executar o COLMAP instalado pelo Homebrew.
+	     Exceções temporárias não são aceitas na App Store: remover antes de publicar. -->
+	<key>com.apple.security.temporary-exception.files.absolute-path.read-only</key>
+	<array>
+		<string>/opt/homebrew/</string>
+		<string>/usr/local/</string>
+	</array>
 </dict>
 </plist>

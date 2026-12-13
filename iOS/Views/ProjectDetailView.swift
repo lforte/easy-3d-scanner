@@ -140,6 +140,21 @@ struct ProjectDetailView: View {
                         Label("Protótipo híbrido neste aparelho", systemImage: "testtube.2")
                     }
                     .disabled(!hasDepthPhotos || !ApplePoseSolver.isSupported)
+                    if macLink.isConnected {
+                        Button {
+                            start(project, remote: true, hybrid: true)
+                        } label: {
+                            Label("Protótipo híbrido (Mac)", systemImage: "desktopcomputer")
+                        }
+                        .disabled(!hasDepthPhotos || !macLink.canProcessHybrid)
+                    } else {
+                        Button {
+                            showMacLink = true
+                        } label: {
+                            Label("Protótipo híbrido (Mac): conectar…", systemImage: "macbook.and.iphone")
+                        }
+                        .disabled(!hasDepthPhotos)
+                    }
                     Toggle("Só a cabeça (ignora o tronco)", isOn: $hybridHeadOnly)
                     Text(hybridFootnote)
                         .font(.footnote).foregroundStyle(.secondary)
@@ -161,10 +176,15 @@ struct ProjectDetailView: View {
 
     private var hybridFootnote: String {
         if !hasDepthPhotos { return "Precisa de fotos com profundidade (modo TrueDepth)." }
+        var notes: [String] = []
         if !ApplePoseSolver.isSupported {
-            return "A fotogrametria da Apple (usada aqui no lugar do COLMAP do Mac) não é suportada neste aparelho."
+            notes.append("Neste aparelho: indisponível (a fotogrametria da Apple, usada aqui no lugar do COLMAP, não é suportada sem LiDAR).")
         }
-        return "Protótipo: posições da câmera pela fotogrametria da Apple + profundidade TrueDepth fundida na GPU (TSDF) + textura da melhor foto com emendas niveladas. Não muda o processamento no Mac."
+        if macLink.isConnected && !macLink.canProcessHybrid {
+            notes.append("No Mac: atualize o Easy 3D Scanner Studio para a versão com o protótipo híbrido.")
+        }
+        notes.append("Protótipo: posições da câmera por fotogrametria (COLMAP no Mac) + profundidade TrueDepth fundida na GPU (TSDF) + textura da melhor foto com emendas niveladas. O modelo híbrido substitui o modelo deste projeto; o processamento normal continua igual.")
+        return notes.joined(separator: "\n")
     }
 
     /// Protótipo híbrido no próprio aparelho: poses pela fotogrametria da Apple (o COLMAP só existe no
@@ -211,7 +231,8 @@ struct ProjectDetailView: View {
         }
     }
 
-    private func start(_ project: ScanProject, remote: Bool) {
+    /// - Parameter hybrid: pede ao Mac o protótipo híbrido em vez da fotogrametria da Apple.
+    private func start(_ project: ScanProject, remote: Bool, hybrid: Bool = false) {
         errorMessage = nil
         log.removeAll()
         fraction = 0
@@ -221,9 +242,13 @@ struct ProjectDetailView: View {
         try? FileManager.default.createDirectory(at: library.modelFolder(for: project), withIntermediateDirectories: true)
         // Modelo novo: a versão editada do anterior não vale mais
         MeshArchive.delete(in: library.modelFolder(for: project))
-        let request = ReconstructionRequest(mode: project.mode,
+        var request = ReconstructionRequest(mode: project.mode,
                                             quality: remote ? .full : .reduced,
                                             highFeatureSensitivity: highSensitivity)
+        if hybrid {
+            request.engine = .hybrid
+            request.hybridHeadOnly = hybridHeadOnly
+        }
         let stream = remote
             ? macLink.reconstructRemotely(projectID: project.id, name: project.name, createdAt: project.createdAt,
                                           imagesFolder: images, outputURL: output, request: request)

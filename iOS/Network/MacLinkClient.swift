@@ -84,6 +84,9 @@ final class MacLinkClient {
     /// Se o Mac conectado sabe listar e enviar trabalhos (Studio com protocolo 4 ou mais novo).
     var canRestore: Bool { isConnected && peerVersion >= 4 }
 
+    /// Se o Mac conectado sabe rodar o protótipo híbrido (Studio com protocolo 5 ou mais novo).
+    var canProcessHybrid: Bool { isConnected && peerVersion >= 5 }
+
     enum RestoreError: LocalizedError {
         case notConnected, outdatedMac, busy
         var errorDescription: String? {

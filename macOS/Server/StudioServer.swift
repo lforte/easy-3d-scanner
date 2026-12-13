@@ -455,12 +455,19 @@ final class StudioServer {
     private func run(_ job: StudioJob, reportingTo link: LinkConnection?) async {
         job.isRunning = true
         job.fraction = 0
-        job.stage = "Reconstruindo"
+        job.stage = job.request.engine == .hybrid ? "Reconstruindo (protótipo híbrido)" : "Reconstruindo"
         job.errorMessage = nil
         // Nome do arquivo pelo ID: renomear o trabalho não "perde" o modelo
         let output = job.folder.appendingPathComponent("modelo.usdz")
+        // Protótipo híbrido (pedido pelo iPhone): mesmo arquivo de saída, mesmo retorno ao aparelho
+        let events = job.request.engine == .hybrid
+            ? HybridStudioEngine.reconstruct(imagesFolder: job.imagesFolder, outputURL: output,
+                                             workFolder: job.folder.appendingPathComponent(HybridStudioEngine.workFolderName,
+                                                                                           isDirectory: true),
+                                             request: job.request)
+            : PhotogrammetryEngine.reconstruct(imagesFolder: job.imagesFolder, outputURL: output, request: job.request)
         do {
-            for try await event in PhotogrammetryEngine.reconstruct(imagesFolder: job.imagesFolder, outputURL: output, request: job.request) {
+            for try await event in events {
                 switch event {
                 case .progress(let f, let s, let r):
                     if f >= 0 { job.fraction = f }
