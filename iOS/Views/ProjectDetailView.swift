@@ -64,7 +64,15 @@ struct ProjectDetailView: View {
                 }
                 .navigationTitle("Protótipo híbrido")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("OK") { hybridReport = nil } }
+                .toolbar {
+                    // Envia o relatório em texto (Mensagens, e-mail, Notas…), como no Pipeline 3D Scanner
+                    ToolbarItem(placement: .topBarLeading) {
+                        ShareLink(item: (["Easy 3D Scanner – Protótipo híbrido", project?.name ?? ""] + report.lines).joined(separator: "\n")) {
+                            Label("Compartilhar", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) { Button("OK") { hybridReport = nil } }
+                }
             }
         }
         .renameProjectAlert($renaming)
