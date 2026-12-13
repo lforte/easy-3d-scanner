@@ -3,6 +3,8 @@ import CoreGraphics
 import CoreVideo
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
+@preconcurrency import AVFoundation
 
 /// Faixa de distância (em metros, a partir da câmera) que contém o objeto de interesse.
 nonisolated struct DepthRange: Codable, Sendable, Equatable {
@@ -10,6 +12,114 @@ nonisolated struct DepthRange: Codable, Sendable, Equatable {
     var far: Float
 
     func contains(_ z: Float) -> Bool { z.isFinite && z > 0 && z >= near && z <= far }
+}
+
+/// Ajustes do filtro de profundidade escolhidos na tela de captura.
+nonisolated struct DepthFilterSettings: Sendable, Equatable {
+    /// Filtro ligado: mostra a sobreposição e grava a máscara de cada foto.
+    var enabled = true
+    /// Faixa automática: começa no objeto mais próximo no centro da imagem.
+    var automatic = true
+    /// No automático: quanto atrás da superfície mais próxima ainda é objeto (metros).
+    var thickness: Float = 0.35
+    /// No manual: distância máxima até a câmera (metros).
+    var manualFar: Float = 0.8
+    /// "Só cabeça": acha o rosto (Vision), corta um pouco abaixo do queixo e estende até o alto do cabelo.
+    /// Evita o pescoço aberto (o tronco se mexe em relação à cabeça e o queixo esconde o pescoço).
+    var headOnly = true
+
+    /// Faixa no modo manual.
+    var manualRange: DepthRange { DepthRange(near: 0.1, far: manualFar) }
+
+    /// Faixa para um mapa de profundidade (no automático, calculada nele; se falhar, usa `fallback`).
+    func range(depth: UnsafeBufferPointer<Float>, width: Int, height: Int, fallback: DepthRange?) -> DepthRange? {
+        guard automatic else { return manualRange }
+        return DepthMask.autoRange(depth: depth, width: width, height: height, thickness: thickness) ?? fallback
+    }
+}
+
+/// Região da cabeça, a partir do retângulo do rosto encontrado pelo Vision.
+///
+/// O mapa de profundidade fica na orientação do sensor ("bruta"); o rosto é detectado com a orientação
+/// que deixa a imagem em pé. Para cada pixel bruto, calculamos onde ele cai na imagem em pé e
+/// comparamos com o rosto: assim "abaixo do queixo" e "alto da cabeça" funcionam em qualquer orientação.
+nonisolated struct HeadRegion: Sendable, Equatable {
+    /// Retângulo do rosto, normalizado na imagem em pé, origem embaixo à esquerda (como o Vision devolve).
+    var faceBox: CGRect
+    /// Orientação EXIF que deixa a imagem bruta em pé (a mesma passada ao Vision).
+    var orientation: CGImagePropertyOrientation
+
+    /// A orientação troca largura e altura?
+    var transposes: Bool { [.left, .right, .leftMirrored, .rightMirrored].contains(orientation) }
+
+    /// Ponto bruto normalizado (origem em cima à esquerda) → ponto em pé normalizado (origem em cima à esquerda).
+    func upright(_ rx: Float, _ ry: Float) -> (Float, Float) {
+        switch orientation {
+        case .up: return (rx, ry)
+        case .upMirrored: return (1 - rx, ry)
+        case .down: return (1 - rx, 1 - ry)
+        case .downMirrored: return (rx, 1 - ry)
+        case .leftMirrored: return (ry, rx)          // transposição
+        case .right: return (1 - ry, rx)             // gira 90° no sentido horário
+        case .rightMirrored: return (1 - ry, 1 - rx) // transposição pela outra diagonal
+        case .left: return (ry, 1 - rx)              // gira 90° no sentido anti-horário
+        @unknown default: return (rx, ry)
+        }
+    }
+
+    /// Geometria da cabeça em pixels da imagem em pé.
+    struct Geometry {
+        var uprightWidth: Float, uprightHeight: Float
+        var centerX: Float, faceTop: Float, faceBottom: Float, faceWidth: Float, faceHeight: Float
+
+        /// Linha de corte: um pouco abaixo do queixo.
+        var cutY: Float { faceBottom + 0.15 * faceHeight }
+        /// Meia largura máxima da cabeça (orelhas, cabelo e um pouco de inclinação).
+        var halfWidth: Float { 0.9 * max(faceWidth, faceHeight) }
+
+        /// Pixel dentro da faixa permitida (acima do corte e perto do rosto na horizontal)?
+        func allowed(_ x: Float, _ y: Float) -> Bool { y <= cutY && abs(x - centerX) <= halfWidth }
+
+        /// Calota do alto da cabeça (cabelo, que o TrueDepth mede mal): metade de cima de uma elipse
+        /// que vai de ~0,55 rosto acima do topo do retângulo até a altura dos olhos.
+        func hair(_ x: Float, _ y: Float) -> Bool {
+            guard y < faceTop + 0.35 * faceHeight else { return false }
+            let cy = faceTop + 0.2 * faceHeight
+            let dx = (x - centerX) / (0.62 * faceWidth), dy = (y - cy) / (0.75 * faceHeight)
+            return dx * dx + dy * dy <= 1
+        }
+
+        /// Miolo do rosto: semente para escolher a parte conectada que é a cabeça.
+        func seed(_ x: Float, _ y: Float) -> Bool {
+            abs(x - centerX) < 0.25 * faceWidth && y > faceTop + 0.2 * faceHeight && y < faceBottom - 0.2 * faceHeight
+        }
+    }
+
+    func geometry(width: Int, height: Int) -> Geometry {
+        let uw = Float(transposes ? height : width), uh = Float(transposes ? width : height)
+        let x0 = Float(faceBox.minX) * uw, x1 = Float(faceBox.maxX) * uw
+        let top = (1 - Float(faceBox.maxY)) * uh, bottom = (1 - Float(faceBox.minY)) * uh
+        return Geometry(uprightWidth: uw, uprightHeight: uh, centerX: (x0 + x1) / 2, faceTop: top, faceBottom: bottom,
+                        faceWidth: x1 - x0, faceHeight: bottom - top)
+    }
+
+    /// Detecta o maior rosto da imagem (Vision, no aparelho, sem rede).
+    static func detect(handler: VNImageRequestHandler, orientation: CGImagePropertyOrientation) -> HeadRegion? {
+        let request = VNDetectFaceRectanglesRequest()
+        guard (try? handler.perform([request])) != nil,
+              let face = request.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height
+                                                    < $1.boundingBox.width * $1.boundingBox.height }),
+              face.confidence > 0.5 else { return nil }
+        return HeadRegion(faceBox: face.boundingBox, orientation: orientation)
+    }
+
+    static func detect(in image: CGImage, orientation: CGImagePropertyOrientation) -> HeadRegion? {
+        detect(handler: VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:]), orientation: orientation)
+    }
+
+    static func detect(in buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> HeadRegion? {
+        detect(handler: VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation, options: [:]), orientation: orientation)
+    }
 }
 
 /// "Filtro de Profundidade": isola o objeto pela distância até a câmera (TrueDepth/LiDAR).
@@ -59,13 +169,35 @@ nonisolated enum DepthMask {
 
     /// Classifica cada pixel: dentro da faixa, mantém só as partes ligadas ao centro da imagem
     /// (ou a maior parte, se nada tocar o centro), preenche os buracos internos e dilata a borda.
+    ///
+    /// Com `head` ("Só cabeça"): corta um pouco abaixo do queixo, acrescenta a calota do cabelo
+    /// e a semente passa a ser o miolo do rosto, então a cabeça sai como uma peça única.
     /// - Returns: máscara de `width × height` bytes (255 = objeto, 0 = fundo).
     static func makeMask(depth: UnsafeBufferPointer<Float>, width: Int, height: Int,
-                         range: DepthRange, dilation: Int = 2) -> [UInt8] {
+                         range: DepthRange, dilation: Int = 2, head: HeadRegion? = nil) -> [UInt8] {
         let count = width * height
         var mask = [UInt8](repeating: 0, count: count)
         guard count > 0, depth.count >= count else { return mask }
         for i in 0..<count where range.contains(depth[i]) { mask[i] = 1 }
+
+        // Só cabeça: posição de cada pixel na imagem em pé (calculada uma vez)
+        var seed: [Bool]? = nil
+        if let head {
+            let g = head.geometry(width: width, height: height)
+            var seeds = [Bool](repeating: false, count: count)
+            let invW = 1 / Float(width), invH = 1 / Float(height)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let (nx, ny) = head.upright((Float(x) + 0.5) * invW, (Float(y) + 0.5) * invH)
+                    let ux = nx * g.uprightWidth, uy = ny * g.uprightHeight
+                    let i = y * width + x
+                    if !g.allowed(ux, uy) { mask[i] = 0; continue }
+                    if g.hair(ux, uy) { mask[i] = 1 }
+                    if mask[i] == 1, g.seed(ux, uy) { seeds[i] = true }
+                }
+            }
+            seed = seeds
+        }
 
         // Rótulos das partes conectadas (vizinhança 4)
         var labels = [Int32](repeating: 0, count: count)
@@ -89,16 +221,26 @@ nonisolated enum DepthMask {
         }
         guard sizes.count > 1 else { return mask }
 
-        // Partes que tocam a janela central (o objeto que o usuário enquadrou).
-        // Vetor indexado pelo rótulo (mais rápido que um Set, mesmo sem otimização do compilador).
+        // Partes que tocam a janela central (o objeto que o usuário enquadrou) ou, no "Só cabeça",
+        // o miolo do rosto. Vetor indexado pelo rótulo (mais rápido que um Set, mesmo sem otimização).
         var keep = [Bool](repeating: false, count: sizes.count)
         let minSize = max(16, count / 2000) // descarta partes minúsculas do centro (ruído)
-        let cw = max(1, width / 4), ch = max(1, height / 4)
         var keptAny = false
-        for y in (height - ch) / 2..<((height - ch) / 2 + ch) {
-            for x in (width - cw) / 2..<((width - cw) / 2 + cw) {
-                let l = Int(labels[y * width + x])
-                if l != 0, !keep[l], sizes[l] >= minSize { keep[l] = true; keptAny = true }
+        if let seed {
+            // Só a maior parte que toca o rosto: a cabeça sai como uma peça única
+            var best = 0
+            for i in 0..<count where seed[i] {
+                let l = Int(labels[i])
+                if l != 0, sizes[l] > sizes[best] { best = l }
+            }
+            if best != 0 { keep[best] = true; keptAny = true }
+        } else {
+            let cw = max(1, width / 4), ch = max(1, height / 4)
+            for y in (height - ch) / 2..<((height - ch) / 2 + ch) {
+                for x in (width - cw) / 2..<((width - cw) / 2 + cw) {
+                    let l = Int(labels[y * width + x])
+                    if l != 0, !keep[l], sizes[l] >= minSize { keep[l] = true; keptAny = true }
+                }
             }
         }
         // Se nada tocar o centro, fica a maior parte
@@ -199,6 +341,62 @@ nonisolated enum DepthMask {
         }
         guard Double(inside) / Double(width * height) >= minCoverage else { return nil }
         return buffer
+    }
+
+    // MARK: - Máscara de uma foto (iPhone na captura; Mac para regerar)
+
+    /// Mapa de profundidade embutido numa foto HEIC/JPEG, em metros, na orientação do sensor.
+    static func embeddedDepth(_ source: CGImageSource) -> (values: [Float], width: Int, height: Int)? {
+        for type in [kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity] {
+            guard let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, type) as? [AnyHashable: Any],
+                  let depth = try? AVDepthData(fromDictionaryRepresentation: info) else { continue }
+            return depthValues(depth)
+        }
+        return nil
+    }
+
+    /// Copia um `AVDepthData` para um vetor compacto de Float (metros), pegando 1 a cada `step` pixels.
+    static func depthValues(_ depthData: AVDepthData, step: Int = 1) -> (values: [Float], width: Int, height: Int) {
+        let map = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32).depthDataMap
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        let fw = CVPixelBufferGetWidth(map), fh = CVPixelBufferGetHeight(map)
+        let rowBytes = CVPixelBufferGetBytesPerRow(map)
+        guard let base = CVPixelBufferGetBaseAddress(map), step >= 1 else { return ([], 0, 0) }
+        let w = fw / step, h = fh / step
+        var out = [Float](repeating: 0, count: w * h)
+        out.withUnsafeMutableBufferPointer { dst in
+            for y in 0..<h {
+                let row = base.advanced(by: y * step * rowBytes).assumingMemoryBound(to: Float.self)
+                for x in 0..<w { dst[y * w + x] = row[x * step] }
+            }
+        }
+        return (out, w, h)
+    }
+
+    /// Procura o rosto numa foto (miniatura na orientação do sensor + orientação EXIF para o Vision).
+    static func detectHead(in source: CGImageSource) -> HeadRegion? {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let exif = (props?[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 1024,
+                                        kCGImageSourceCreateThumbnailWithTransform: false]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return HeadRegion.detect(in: thumb, orientation: exif)
+    }
+
+    /// Gera a máscara (PNG) de uma foto com profundidade embutida. No automático, a faixa é calculada
+    /// na própria foto; `fallback` é usada se não der. Devolve `nil` se a foto não tem profundidade
+    /// ou se a máscara sairia vazia (então a foto vai inteira).
+    static func photoMaskPNG(source: CGImageSource, settings: DepthFilterSettings, fallback: DepthRange? = nil) -> Data? {
+        guard let depth = embeddedDepth(source) else { return nil }
+        let head = settings.headOnly ? detectHead(in: source) : nil
+        return depth.values.withUnsafeBufferPointer { buf -> Data? in
+            guard let range = settings.range(depth: buf, width: depth.width, height: depth.height, fallback: fallback) else { return nil }
+            let mask = makeMask(depth: buf, width: depth.width, height: depth.height, range: range, head: head)
+            guard coverage(mask) >= 0.005 else { return nil }
+            return pngData(mask: mask, width: depth.width, height: depth.height)
+        }
     }
 
     /// Há pelo menos uma máscara de profundidade na pasta?

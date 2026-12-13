@@ -1,72 +1,64 @@
 @preconcurrency import AVFoundation
+import CoreImage
 import QuartzCore
+import Vision
 import os
 
-/// Ajustes do filtro de profundidade escolhidos na tela de captura.
-nonisolated struct DepthFilterSettings: Sendable, Equatable {
-    /// Filtro ligado: mostra a sobreposição e grava a máscara de cada foto.
-    var enabled = true
-    /// Faixa automática: começa no objeto mais próximo no centro da imagem.
-    var automatic = true
-    /// No automático: quanto atrás da superfície mais próxima ainda é objeto (metros).
-    var thickness: Float = 0.35
-    /// No manual: distância máxima até a câmera (metros).
-    var manualFar: Float = 0.8
-
-    /// Faixa no modo manual.
-    var manualRange: DepthRange { DepthRange(near: 0.1, far: manualFar) }
-
-    /// Faixa para um mapa de profundidade (no automático, calculada nele; se falhar, usa `fallback`).
-    func range(depth: UnsafeBufferPointer<Float>, width: Int, height: Int, fallback: DepthRange?) -> DepthRange? {
-        guard automatic else { return manualRange }
-        return DepthMask.autoRange(depth: depth, width: width, height: height, thickness: thickness) ?? fallback
-    }
-}
-
-/// Recebe o mapa de profundidade ao vivo do TrueDepth (`AVCaptureDepthDataOutput`), calcula a faixa do
-/// objeto e desenha a sobreposição da prévia, no estilo do 3D Scanner App:
+/// Prévia do "Filtro de Profundidade" na câmera TrueDepth, no estilo do 3D Scanner App:
 /// fundo excluído em vermelho translúcido, objeto colorido pela distância e contorno branco na borda.
 ///
-/// Todo o trabalho roda na fila da profundidade, em meia resolução (320×240); a prévia da câmera continua
-/// no `AVCaptureVideoPreviewLayer` e a sobreposição é só um `CALayer` composto pela GPU, então a taxa de
-/// quadros da câmera não cai.
-nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDepthDataOutputDelegate, @unchecked Sendable {
+/// Sem atraso visível: vídeo e profundidade chegam juntos (`AVCaptureDataOutputSynchronizer`) e o
+/// processador desenha **o próprio vídeo** com a sobreposição por cima, no mesmo quadro (Core Image na GPU),
+/// numa `AVSampleBufferDisplayLayer`. Assim a máscara nunca fica "atrás" da imagem quando a pessoa se mexe.
+/// Quadros atrasados são descartados (`alwaysDiscardsLate…`) e a profundidade ao vivo vai sem o filtro
+/// temporal da Apple, que suaviza entre quadros e causa arrasto.
+nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unchecked Sendable {
 
-    /// Camada desenhada por cima da prévia (adicionada pelo `CameraPreview`).
-    let overlayLayer: CALayer = {
-        let layer = CALayer()
-        layer.contentsGravity = .resizeAspectFill
-        layer.magnificationFilter = .linear
-        layer.isHidden = true
-        return layer
-    }()
+    /// Camada com o vídeo + sobreposição (fica por cima da prévia normal da câmera).
+    nonisolated(unsafe) let displayLayer: AVSampleBufferDisplayLayer
+    /// Recebe os quadros prontos (pode ser usado fora da thread principal).
+    nonisolated(unsafe) private let renderer: AVSampleBufferVideoRenderer
 
-    let queue = DispatchQueue(label: "easy3dscanner.depthfilter", qos: .userInitiated)
+    @MainActor override init() {
+        let layer = AVSampleBufferDisplayLayer()
+        layer.videoGravity = .resizeAspectFill
+        displayLayer = layer
+        renderer = layer.sampleBufferRenderer
+        super.init()
+    }
+
+    let queue = DispatchQueue(label: "easy3dscanner.depthfilter", qos: .userInteractive)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var pool: CVPixelBufferPool?
+    private var poolSize: CGSize = .zero
+    private var synchronizer: AVCaptureDataOutputSynchronizer?
+    private weak var videoOutput: AVCaptureVideoDataOutput?
+    private weak var depthOutput: AVCaptureDepthDataOutput?
 
     private struct State {
         var settings = DepthFilterSettings()
         var mirrored = true
         /// Última faixa usada (suavizada no automático, para não piscar).
         var range: DepthRange?
+        /// Último rosto encontrado na prévia (e há quantos quadros).
+        var head: HeadRegion?
+        var headAge = 0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private var frameCounter = 0
+    /// Última sobreposição (reaproveitada se um quadro vier sem profundidade).
+    private var lastOverlay: CIImage?
 
     /// Chamado na thread principal quando a faixa muda de forma visível (para o texto da tela).
     var onRangeChange: (@MainActor @Sendable (DepthRange?) -> Void)?
+    /// Chamado na thread principal quando o rosto aparece ou some (para o texto da tela).
+    var onFaceChange: (@MainActor @Sendable (Bool) -> Void)?
     private var reportedRange: DepthRange?
+    private var reportedFace = false
 
     var settings: DepthFilterSettings {
         get { state.withLock { $0.settings } }
-        set {
-            state.withLock { $0.settings = newValue }
-            let hidden = !newValue.enabled
-            DispatchQueue.main.async { [overlayLayer] in
-                CATransaction.begin(); CATransaction.setDisableActions(true)
-                overlayLayer.isHidden = hidden
-                if hidden { overlayLayer.contents = nil }
-                CATransaction.commit()
-            }
-        }
+        set { state.withLock { $0.settings = newValue } }
     }
 
     /// Faixa atual (a mesma mostrada na prévia).
@@ -74,76 +66,161 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDepthDataOutput
 
     func setMirrored(_ mirrored: Bool) { state.withLock { $0.mirrored = mirrored } }
 
-    // MARK: - Profundidade ao vivo
+    /// Liga o sincronizador às saídas (chamado na fila da sessão, depois de adicioná-las).
+    func attach(video: AVCaptureVideoDataOutput, depth: AVCaptureDepthDataOutput) {
+        videoOutput = video
+        depthOutput = depth
+        let sync = AVCaptureDataOutputSynchronizer(dataOutputs: [video, depth])
+        sync.setDelegate(self, queue: queue)
+        synchronizer = sync
+    }
 
-    func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
-                         timestamp: CMTime, connection: AVCaptureConnection) {
-        let (settings, mirrored, previous) = state.withLock { ($0.settings, $0.mirrored, $0.range) }
-        guard settings.enabled else { return }
-        let (depth, w, h) = Self.depthValues(depthData, step: 2)
-        guard w > 2, h > 2 else { return }
+    // MARK: - Quadros sincronizados
 
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                didOutput collection: AVCaptureSynchronizedDataCollection) {
+        guard let videoOutput, let depthOutput,
+              let video = collection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+              !video.sampleBufferWasDropped,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(video.sampleBuffer) else { return }
+        let syncedDepth = collection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData
+        let depthData = (syncedDepth?.depthDataWasDropped ?? true) ? nil : syncedDepth?.depthData
+
+        let (settings, mirrored) = state.withLock { ($0.settings, $0.mirrored) }
+        // Orientação que deixa o quadro bruto do sensor em pé, igual à prévia (a frontal é espelhada)
+        let orientation: CGImagePropertyOrientation = mirrored ? .leftMirrored : .right
+
+        var overlay: CIImage? = nil
+        if settings.enabled {
+            if let depthData {
+                overlay = makeOverlay(depthData: depthData, video: pixelBuffer, orientation: orientation, settings: settings)
+                lastOverlay = overlay
+            } else {
+                overlay = lastOverlay
+            }
+        } else {
+            lastOverlay = nil
+            reportIfChanged(range: nil, face: false)
+        }
+        present(video: pixelBuffer, overlay: overlay, orientation: orientation, time: video.timestamp)
+    }
+
+    /// Calcula a faixa, a máscara e a imagem da sobreposição (já em pé, no tamanho do mapa de profundidade).
+    private func makeOverlay(depthData: AVDepthData, video: CVPixelBuffer, orientation: CGImagePropertyOrientation,
+                             settings: DepthFilterSettings) -> CIImage? {
+        // Rosto: a cada 3 quadros (o Vision roda no Neural Engine; o rosto quase não muda entre quadros)
+        frameCounter += 1
+        var head: HeadRegion? = nil
+        if settings.headOnly {
+            if frameCounter % 3 == 0 {
+                let found = HeadRegion.detect(in: video, orientation: orientation)
+                state.withLock {
+                    if let found { $0.head = found; $0.headAge = 0 } else { $0.headAge += 1 }
+                }
+            }
+            head = state.withLock { s -> HeadRegion? in
+                guard s.headAge < 6, let h = s.head, h.orientation == orientation else { return nil }
+                return h
+            }
+        }
+
+        let (depth, w, h) = DepthMask.depthValues(depthData, step: 2)
+        guard w > 2, h > 2 else { return nil }
+        let previous = currentRange
         let range: DepthRange? = depth.withUnsafeBufferPointer { buf in
             guard var r = settings.range(depth: buf, width: w, height: h, fallback: previous) else { return nil }
-            // Suaviza a faixa automática entre quadros (evita tremer com o ruído do sensor)
+            // Suaviza só a faixa (não a máscara) entre quadros, para o texto não tremer
             if settings.automatic, let p = previous {
-                r = DepthRange(near: p.near * 0.7 + r.near * 0.3, far: p.far * 0.7 + r.far * 0.3)
+                r = DepthRange(near: p.near * 0.6 + r.near * 0.4, far: p.far * 0.6 + r.far * 0.4)
             }
             return r
         }
         state.withLock { $0.range = range }
+        reportIfChanged(range: range, face: head != nil)
+        guard let range else { return nil }
 
-        let image: CGImage? = range.flatMap { range in
-            depth.withUnsafeBufferPointer { buf in
-                let mask = DepthMask.makeMask(depth: buf, width: w, height: h, range: range, dilation: 1)
-                return Self.overlayImage(depth: buf, mask: mask, width: w, height: h, range: range, mirrored: mirrored)
-            }
+        let image: CGImage? = depth.withUnsafeBufferPointer { buf in
+            let mask = DepthMask.makeMask(depth: buf, width: w, height: h, range: range, dilation: 1, head: head)
+            return Self.overlayImage(depth: buf, mask: mask, width: w, height: h, range: range,
+                                     mirrored: orientation == .leftMirrored)
         }
-        DispatchQueue.main.async { [overlayLayer] in
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            overlayLayer.contents = image
-            overlayLayer.isHidden = image == nil
-            CATransaction.commit()
-        }
-        reportIfChanged(range)
+        return image.map { CIImage(cgImage: $0) }
     }
 
-    /// Avisa a tela só quando a faixa muda pelo menos 1 cm (evita redesenhar o SwiftUI a cada quadro).
-    private func reportIfChanged(_ range: DepthRange?) {
+    /// Desenha o quadro de vídeo em pé com a sobreposição e entrega à camada de exibição.
+    private func present(video: CVPixelBuffer, overlay: CIImage?, orientation: CGImagePropertyOrientation, time: CMTime) {
+        var frame = CIImage(cvPixelBuffer: video).oriented(orientation)
+        frame = frame.transformed(by: CGAffineTransform(translationX: -frame.extent.minX, y: -frame.extent.minY))
+        // Tamanho de tela basta (lado maior ≤ 1280): menos trabalho para a GPU
+        let scale = min(1, 1280 / max(frame.extent.width, frame.extent.height))
+        if scale < 1 { frame = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) }
+        let size = CGSize(width: frame.extent.width.rounded(.down), height: frame.extent.height.rounded(.down))
+        if let overlay, overlay.extent.width > 0 {
+            let fitted = overlay.transformed(by: CGAffineTransform(scaleX: size.width / overlay.extent.width,
+                                                                   y: size.height / overlay.extent.height))
+            frame = fitted.composited(over: frame)
+        }
+
+        guard let output = makeBuffer(size: size) else { return }
+        ciContext.render(frame, to: output, bounds: CGRect(origin: .zero, size: size), colorSpace: CGColorSpaceCreateDeviceRGB())
+
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: output, formatDescriptionOut: &format)
+        guard let format else { return }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: output, formatDescription: format,
+                                                 sampleTiming: &timing, sampleBufferOut: &sample)
+        guard let sample else { return }
+        // Mostra já, sem relógio de reprodução: é uma prévia ao vivo
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush() }
+        renderer.enqueue(sample)
+    }
+
+    private func makeBuffer(size: CGSize) -> CVPixelBuffer? {
+        if pool == nil || poolSize != size {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: Int(size.width), kCVPixelBufferHeightKey: Int(size.height),
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            ]
+            var newPool: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(nil, [kCVPixelBufferPoolMinimumBufferCountKey: 4] as CFDictionary, attrs as CFDictionary, &newPool)
+            pool = newPool
+            poolSize = size
+        }
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+        return buffer
+    }
+
+    /// Avisa a tela só quando a faixa muda pelo menos 1 cm ou o rosto aparece/some
+    /// (evita redesenhar o SwiftUI a cada quadro).
+    private func reportIfChanged(range: DepthRange?, face: Bool) {
         let changed: Bool
         switch (reportedRange, range) {
         case (nil, nil): changed = false
         case let (a?, b?): changed = abs(a.near - b.near) >= 0.01 || abs(a.far - b.far) >= 0.01
         default: changed = true
         }
-        guard changed else { return }
-        reportedRange = range
-        if let callback = onRangeChange {
-            Task { @MainActor in callback(range) }
+        if changed {
+            reportedRange = range
+            if let callback = onRangeChange { Task { @MainActor in callback(range) } }
+        }
+        if face != reportedFace {
+            reportedFace = face
+            if let callback = onFaceChange { Task { @MainActor in callback(face) } }
         }
     }
 
-    // MARK: - Utilidades
-
-    /// Copia o mapa de profundidade para um vetor compacto de Float (metros), pegando 1 a cada `step` pixels.
-    /// Fica na orientação do sensor (paisagem), a mesma da profundidade embutida no HEIC.
-    static func depthValues(_ depthData: AVDepthData, step: Int = 1) -> ([Float], Int, Int) {
-        let map = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32).depthDataMap
-        CVPixelBufferLockBaseAddress(map, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
-        let fw = CVPixelBufferGetWidth(map), fh = CVPixelBufferGetHeight(map)
-        let rowBytes = CVPixelBufferGetBytesPerRow(map)
-        guard let base = CVPixelBufferGetBaseAddress(map), step >= 1 else { return ([], 0, 0) }
-        let w = fw / step, h = fh / step
-        var out = [Float](repeating: 0, count: w * h)
-        out.withUnsafeMutableBufferPointer { dst in
-            for y in 0..<h {
-                let row = base.advanced(by: y * step * rowBytes).assumingMemoryBound(to: Float.self)
-                for x in 0..<w { dst[y * w + x] = row[x * step] }
-            }
-        }
-        return (out, w, h)
-    }
+    // MARK: - Desenho
 
     /// Imagem RGBA da sobreposição, já girada para retrato (e espelhada na câmera frontal, como a prévia).
     private static func overlayImage(depth: UnsafeBufferPointer<Float>, mask: [UInt8], width w: Int, height h: Int,

@@ -2,6 +2,7 @@
 import Observation
 import UIKit
 import CoreMotion
+import ImageIO
 
 /// Controla a câmera para os modos de fotogrametria "manuais":
 /// - órbita sem LiDAR (câmera traseira),
@@ -40,12 +41,16 @@ final class CameraCaptureController: NSObject {
     /// Filtro de profundidade (só com a câmera TrueDepth).
     @ObservationIgnored let depthFilter = DepthFilterProcessor()
     @ObservationIgnored nonisolated(unsafe) private let depthOutput = AVCaptureDepthDataOutput()
+    /// Vídeo ao vivo, sincronizado com a profundidade (a prévia do filtro desenha os dois juntos).
+    @ObservationIgnored nonisolated(unsafe) private let videoOutput = AVCaptureVideoDataOutput()
     /// A prévia ao vivo da profundidade está funcionando (o filtro pode ser usado).
     private(set) var depthFilterAvailable = false
     /// Ajustes do filtro (a tela altera; o processador e as fotos usam).
     var depthFilterSettings = DepthFilterSettings() { didSet { depthFilter.settings = depthFilterSettings } }
     /// Faixa atual do filtro, para mostrar na tela.
     private(set) var depthRange: DepthRange?
+    /// O modo "Só cabeça" está achando um rosto na prévia.
+    private(set) var faceFound = false
     /// Ajustes do filtro no instante de cada disparo (`nil` = foto sem máscara).
     @ObservationIgnored private var pendingFilter: [(settings: DepthFilterSettings, range: DepthRange?)?] = []
 
@@ -62,6 +67,7 @@ final class CameraCaptureController: NSObject {
         depthFilter.settings = depthFilterSettings
         depthFilter.setMirrored(camera == .front)
         depthFilter.onRangeChange = { [weak self] range in self?.depthRange = range }
+        depthFilter.onFaceChange = { [weak self] found in self?.faceFound = found }
 
         Task {
             guard await AVCaptureDevice.requestAccess(for: .video) else {
@@ -87,7 +93,7 @@ final class CameraCaptureController: NSObject {
     /// Configuração da sessão fora da thread principal.
     private nonisolated func configure(camera: Camera) async -> (depth: Bool, liveDepth: Bool, error: String?) {
         await withCheckedContinuation { cont in
-            sessionQueue.async { [session, output, depthOutput, depthFilter] in
+            sessionQueue.async { [session, output, depthOutput, videoOutput, depthFilter] in
                 session.beginConfiguration()
                 session.sessionPreset = .photo
 
@@ -111,24 +117,28 @@ final class CameraCaptureController: NSObject {
                 let depth = output.isDepthDataDeliverySupported
                 output.isDepthDataDeliveryEnabled = depth
 
-                // Profundidade ao vivo para o filtro (prévia colorida), só na câmera TrueDepth
+                // Profundidade ao vivo para o filtro (prévia colorida), só na câmera TrueDepth.
+                // Vídeo e profundidade vão juntos para o sincronizador, que desenha os dois no mesmo quadro.
                 var liveDepth = false
                 if device.deviceType == .builtInTrueDepthCamera, depth {
-                    if !session.outputs.contains(depthOutput), session.canAddOutput(depthOutput) {
-                        session.addOutput(depthOutput)
+                    for out in [videoOutput as AVCaptureOutput, depthOutput] where !session.outputs.contains(out) {
+                        if session.canAddOutput(out) { session.addOutput(out) }
                     }
-                    if session.outputs.contains(depthOutput) {
-                        depthOutput.isFilteringEnabled = true // preenche buracos e suaviza
+                    if session.outputs.contains(depthOutput), session.outputs.contains(videoOutput) {
+                        // Sem o filtro temporal da Apple: ele suaviza entre quadros e faz a máscara "arrastar"
+                        depthOutput.isFilteringEnabled = false
                         depthOutput.alwaysDiscardsLateDepthData = true
-                        depthOutput.setDelegate(depthFilter, callbackQueue: depthFilter.queue)
-                        if let connection = depthOutput.connection(with: .depthData) {
-                            // Sempre na orientação do sensor; o processador gira e espelha como a prévia
+                        videoOutput.alwaysDiscardsLateVideoFrames = true
+                        // Sempre na orientação do sensor; o processador gira e espelha como a prévia
+                        for connection in [depthOutput.connection(with: .depthData), videoOutput.connection(with: .video)] {
+                            guard let connection else { continue }
                             if connection.isVideoMirroringSupported {
                                 connection.automaticallyAdjustsVideoMirroring = false
                                 connection.isVideoMirrored = false
                             }
                             connection.isEnabled = true
                         }
+                        depthFilter.attach(video: videoOutput, depth: depthOutput)
                         liveDepth = true
                     }
                 }
@@ -190,7 +200,7 @@ final class CameraCaptureController: NSObject {
         }
     }
 
-    private func store(_ data: Data?, depth: CapturedDepth?) {
+    private func store(_ data: Data?) {
         inFlight = max(0, inFlight - 1)
         let gravity = pendingGravity.isEmpty ? nil : pendingGravity.removeFirst()
         let filter = pendingFilter.isEmpty ? nil : pendingFilter.removeFirst()
@@ -200,45 +210,19 @@ final class CameraCaptureController: NSObject {
         Task.detached(priority: .utility) {
             try? data.write(to: url)
             try? gravity?.save(forImage: url)
-            if let filter, let depth {
-                Self.saveDepthMask(depth: depth, settings: filter.settings, fallback: filter.range, forImage: url)
+            if let filter, let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let mask = DepthMask.photoMaskPNG(source: source, settings: filter.settings, fallback: filter.range) {
+                try? mask.write(to: DepthMask.sidecarURL(forImage: url), options: .atomic)
             }
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 }
 
-extension CameraCaptureController {
-    /// Gera e grava a máscara do filtro de profundidade de uma foto. Usa a profundidade da própria foto
-    /// (a mesma embutida no HEIC), na resolução e orientação dela; no automático, a faixa é recalculada
-    /// nessa foto (o objeto pode ter se mexido desde a prévia).
-    nonisolated private static func saveDepthMask(depth: CapturedDepth, settings: DepthFilterSettings,
-                                                  fallback: DepthRange?, forImage url: URL) {
-        let data: Data? = depth.values.withUnsafeBufferPointer { buf in
-            guard let range = settings.range(depth: buf, width: depth.width, height: depth.height, fallback: fallback) else { return nil }
-            let mask = DepthMask.makeMask(depth: buf, width: depth.width, height: depth.height, range: range)
-            // Máscara vazia não ajuda: o Mac então usa a foto inteira
-            guard DepthMask.coverage(mask) >= 0.005 else { return nil }
-            return DepthMask.pngData(mask: mask, width: depth.width, height: depth.height)
-        }
-        try? data?.write(to: DepthMask.sidecarURL(forImage: url), options: .atomic)
-    }
-}
-
-/// Profundidade de uma foto (metros, orientação do sensor), copiada para fora do `AVCapturePhoto`.
-nonisolated struct CapturedDepth: Sendable {
-    var values: [Float]
-    var width: Int
-    var height: Int
-}
-
 extension CameraCaptureController: AVCapturePhotoCaptureDelegate {
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        // A máscara é gerada da foto gravada (profundidade embutida + rosto), igual ao que o Mac recebe
         let data = error == nil ? photo.fileDataRepresentation() : nil
-        let depth = photo.depthData.map { d -> CapturedDepth in
-            let (values, w, h) = DepthFilterProcessor.depthValues(d)
-            return CapturedDepth(values: values, width: w, height: h)
-        }
-        Task { @MainActor in self.store(data, depth: depth) }
+        Task { @MainActor in self.store(data) }
     }
 }

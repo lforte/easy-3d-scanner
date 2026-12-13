@@ -45,7 +45,7 @@ struct PhotoCaptureView: View {
     var body: some View {
         ZStack {
             CameraPreview(session: camera.session, mirrored: style == .trueDepth,
-                          overlay: style == .trueDepth ? camera.depthFilter.overlayLayer : nil)
+                          overlay: style == .trueDepth ? camera.depthFilter.displayLayer : nil)
                 .ignoresSafeArea()
 
             if style == .turntable {
@@ -126,6 +126,11 @@ struct PhotoCaptureView: View {
                 Text("Manual").tag(false)
             }
             .pickerStyle(.segmented)
+            Toggle(isOn: $camera.depthFilterSettings.headOnly) {
+                Text(camera.depthFilterSettings.headOnly && !camera.faceFound
+                     ? "Só cabeça (procurando rosto…)" : "Só cabeça")
+                    .font(.caption)
+            }
             if camera.depthFilterSettings.automatic {
                 HStack {
                     Text("Profundidade do objeto: \(Int(camera.depthFilterSettings.thickness * 100)) cm")
@@ -217,7 +222,7 @@ struct PhotoCaptureView: View {
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var mirrored = false
-    /// Camada desenhada por cima da imagem (sobreposição do filtro de profundidade).
+    /// Camada desenhada por cima da imagem (vídeo + sobreposição do filtro de profundidade, sincronizados).
     var overlay: CALayer? = nil
 
     final class PreviewView: UIView {
