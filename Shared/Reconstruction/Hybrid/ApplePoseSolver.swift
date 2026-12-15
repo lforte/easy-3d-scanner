@@ -39,6 +39,12 @@ nonisolated enum ApplePoseSolver {
         var config = PhotogrammetrySession.Configuration()
         config.sampleOrdering = .sequential
         config.isObjectMaskingEnabled = false
+        // Intermediários numa pasta própria, apagada ao terminar (sem acumular no tmp do sistema)
+        let work = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Easy3DFotogrametria/\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        config.checkpointDirectory = work
         let session = try PhotogrammetrySession(input: samples(images: images, foreground: foreground), configuration: config)
         try session.process(requests: [.poses])
         var result: PhotogrammetrySession.Poses?

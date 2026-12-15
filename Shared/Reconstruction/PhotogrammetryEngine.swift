@@ -80,13 +80,34 @@ nonisolated enum PhotogrammetryEngine {
 
     static var isSupported: Bool { PhotogrammetrySession.isSupported }
 
+    /// Pasta onde versões antigas do app deixavam os temporários da fotogrametria
+    /// (o `PhotogrammetrySession` cria ali uma pasta por sessão e nunca a apaga).
+    static var legacyTemporaryRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("com.apple.coreoc.Photogrammetry", isDirectory: true)
+    }
+
+    /// Apaga os temporários deixados por versões antigas. Chamar só quando nenhuma reconstrução estiver rodando.
+    static func removeLegacyTemporaries() {
+        try? FileManager.default.removeItem(at: legacyTemporaryRoot)
+    }
+
     /// Executa a reconstrução das imagens em `imagesFolder` e grava um USDZ em `outputURL`.
-    static func reconstruct(imagesFolder: URL, outputURL: URL,
-                            request: ReconstructionRequest) -> AsyncThrowingStream<ReconstructionEvent, Error> {
+    /// - Parameter workFolder: pasta dos arquivos intermediários da fotogrametria (vários GB). Sem ela,
+    ///   usa uma pasta temporária própria. Em qualquer caso, é apagada ao terminar (com sucesso, erro
+    ///   ou cancelamento): o modelo USDZ final é autocontido e reprocessar começa do zero.
+    static func reconstruct(imagesFolder: URL, outputURL: URL, request: ReconstructionRequest,
+                            workFolder: URL? = nil) -> AsyncThrowingStream<ReconstructionEvent, Error> {
         AsyncThrowingStream { continuation in
+            let work = workFolder ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("Easy3DFotogrametria/\(UUID().uuidString)", isDirectory: true)
             let task = Task.detached(priority: .userInitiated) {
+                defer { try? FileManager.default.removeItem(at: work) }
                 do {
                     var config = PhotogrammetrySession.Configuration()
+                    // Intermediários na pasta do trabalho, e não no tmp compartilhado do sistema
+                    try? FileManager.default.removeItem(at: work)
+                    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                    config.checkpointDirectory = work
                     config.sampleOrdering = .sequential
                     config.featureSensitivity = request.highFeatureSensitivity ? .high : .normal
                     config.isObjectMaskingEnabled = true
