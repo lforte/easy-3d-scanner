@@ -49,7 +49,7 @@ struct HomeView: View {
                 }
                 .padding()
             }
-            .navigationTitle("Easy 3D Scanner")
+            .tituloDaVersao()
             .renameProjectAlert($renaming)
             .refreshable { await syncWithMac() }
             // Ao voltar para a lista, sincroniza com o Mac (nomes alterados lá aparecem aqui)
@@ -158,5 +158,16 @@ private struct ProjectRow: View {
         }
         .padding(12)
         .background(.background.secondary, in: .rect(cornerRadius: 14))
+    }
+}
+
+// Branch de teste: identifica esta versão na tela inicial para não confundir com as outras
+extension View {
+    @ViewBuilder func tituloDaVersao() -> some View {
+        if #available(iOS 26.0, *) {
+            self.navigationTitle("Easy 3d Scanner").navigationSubtitle("Filtro de Profundidade")
+        } else {
+            self.navigationTitle("Easy 3d Scanner - Filtro de Profundidade")
+        }
     }
 }

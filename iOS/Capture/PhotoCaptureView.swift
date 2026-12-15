@@ -127,9 +127,7 @@ struct PhotoCaptureView: View {
             }
             .pickerStyle(.segmented)
             Toggle(isOn: $camera.depthFilterSettings.headOnly) {
-                Text(camera.depthFilterSettings.headOnly && !camera.faceFound
-                     ? "Só cabeça (procurando rosto…)" : "Só cabeça")
-                    .font(.caption)
+                Text("Só cabeça").font(.caption)
             }
             if camera.depthFilterSettings.automatic {
                 HStack {
@@ -156,7 +154,7 @@ struct PhotoCaptureView: View {
         guard let r = camera.depthRange else {
             return "Aponte para o objeto: nada foi encontrado no centro da imagem."
         }
-        return "Objeto entre \(Int(r.near * 100)) e \(Int(r.far * 100)) cm • vermelho = fundo removido"
+        return "Objeto a até \(Int(r.far * 100)) cm • vermelho = fundo removido"
     }
 
     private var progress: some View {

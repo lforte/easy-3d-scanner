@@ -3,7 +3,6 @@ import CoreGraphics
 import CoreVideo
 import ImageIO
 import UniformTypeIdentifiers
-import Vision
 @preconcurrency import AVFoundation
 
 /// Faixa de distância (em metros, a partir da câmera) que contém o objeto de interesse.
@@ -24,8 +23,8 @@ nonisolated struct DepthFilterSettings: Sendable, Equatable {
     var thickness: Float = 0.35
     /// No manual: distância máxima até a câmera (metros).
     var manualFar: Float = 0.8
-    /// "Só cabeça": acha o rosto (Vision), corta um pouco abaixo do queixo e estende até o alto do cabelo.
-    /// Evita o pescoço aberto (o tronco se mexe em relação à cabeça e o queixo esconde o pescoço).
+    /// "Só cabeça": mantém só os `HeadCrop.height` de cima (cabeça e começo do pescoço), medidos em metros.
+    /// O tronco fica de fora porque se mexe em relação à cabeça entre as fotos.
     var headOnly = true
 
     /// Faixa no modo manual.
@@ -38,28 +37,13 @@ nonisolated struct DepthFilterSettings: Sendable, Equatable {
     }
 }
 
-/// Região da cabeça, a partir do retângulo do rosto encontrado pelo Vision.
-///
-/// O mapa de profundidade fica na orientação do sensor ("bruta"); o rosto é detectado com a orientação
-/// que deixa a imagem em pé. Para cada pixel bruto, calculamos onde ele cai na imagem em pé e
-/// comparamos com o rosto: assim "abaixo do queixo" e "alto da cabeça" funcionam em qualquer orientação.
-nonisolated struct HeadRegion: Sendable, Equatable {
-    /// Retângulo do rosto, normalizado na imagem em pé, origem embaixo à esquerda (como o Vision devolve).
-    var faceBox: CGRect
-    /// Orientação EXIF que deixa a imagem bruta em pé (a mesma passada ao Vision).
-    var orientation: CGImagePropertyOrientation
-    /// Inclinação da cabeça no plano da imagem (radianos, como o Vision devolve; 0 = reta).
-    var roll: Float = 0
-
-    /// Sinal da inclinação do Vision na imagem em pé com y para baixo (conferido com fotos reais).
-    static let rollSign: Float = 1
-
+nonisolated extension CGImagePropertyOrientation {
     /// A orientação troca largura e altura?
-    var transposes: Bool { [.left, .right, .leftMirrored, .rightMirrored].contains(orientation) }
+    var transposes: Bool { [.left, .right, .leftMirrored, .rightMirrored].contains(self) }
 
     /// Ponto bruto normalizado (origem em cima à esquerda) → ponto em pé normalizado (origem em cima à esquerda).
     func upright(_ rx: Float, _ ry: Float) -> (Float, Float) {
-        switch orientation {
+        switch self {
         case .up: return (rx, ry)
         case .upMirrored: return (1 - rx, ry)
         case .down: return (1 - rx, 1 - ry)
@@ -71,87 +55,24 @@ nonisolated struct HeadRegion: Sendable, Equatable {
         @unknown default: return (rx, ry)
         }
     }
+}
 
-    /// Geometria da cabeça em pixels da imagem em pé.
-    struct Geometry {
-        var uprightWidth: Float, uprightHeight: Float
-        var centerX: Float, faceTop: Float, faceBottom: Float, faceWidth: Float, faceHeight: Float
-        var cosRoll: Float = 1, sinRoll: Float = 0
+/// Recorte do "Só cabeça": uma altura **em metros** a partir do ponto mais alto do objeto.
+///
+/// Vale para qualquer vista (frente, perfil e costas), porque não depende de achar o rosto. A versão
+/// anterior limitava a largura pelo retângulo do rosto (Vision) e completava o cabelo com uma elipse: de
+/// perfil a nuca ficava de fora da máscara e um pedaço da parede entrava, e o Mac reconstruía a cabeça
+/// sem a parte de trás, com o nariz torto e manchas do fundo na testa.
+nonisolated struct HeadCrop: Sendable, Equatable {
+    /// Altura mantida: cabeça (~24 cm) e começo do pescoço.
+    static let height: Float = 0.26
 
-        /// Linha de corte: um pouco abaixo do queixo.
-        var cutY: Float { faceBottom + 0.1 * faceHeight }
-
-        /// Desfaz a inclinação da cabeça: gira o ponto em torno do centro do rosto,
-        /// para que "abaixo do queixo" siga o eixo da cabeça e não o da imagem.
-        func straight(_ x: Float, _ y: Float) -> (Float, Float) {
-            let cy = (faceTop + faceBottom) / 2
-            let px = x - centerX, py = y - cy
-            return (centerX + px * cosRoll + py * sinRoll, cy - px * sinRoll + py * cosRoll)
-        }
-
-        /// Pixel dentro da região da cabeça? Sem limite para cima (o fundo já sai pela distância, e olhando
-        /// para baixo o alto da cabeça fica bem acima do rosto); da altura dos olhos até o queixo a largura
-        /// estreita (olhando para baixo, os ombros ficam na altura do queixo); abaixo do queixo, só o pescoço.
-        func allowed(_ x0: Float, _ y0: Float) -> Bool {
-            let (x, y) = straight(x0, y0)
-            guard y <= cutY else { return false }
-            let eyes = faceTop + 0.5 * faceHeight
-            let half: Float
-            if y <= eyes {
-                half = 0.85 * faceWidth
-            } else if y <= faceBottom {
-                let t = (y - eyes) / max(1, faceBottom - eyes)
-                half = (0.85 - 0.35 * t) * faceWidth
-            } else {
-                half = 0.35 * faceWidth
-            }
-            return abs(x - centerX) <= half
-        }
-
-        /// Calota do alto da cabeça (cabelo, que o TrueDepth mede mal): metade de cima de uma elipse
-        /// que vai de ~0,55 rosto acima do topo do retângulo até a altura dos olhos.
-        func hair(_ x0: Float, _ y0: Float) -> Bool {
-            let (x, y) = straight(x0, y0)
-            guard y < faceTop + 0.35 * faceHeight else { return false }
-            let cy = faceTop + 0.2 * faceHeight
-            let dx = (x - centerX) / (0.56 * faceWidth), dy = (y - cy) / (0.7 * faceHeight)
-            return dx * dx + dy * dy <= 1
-        }
-
-        /// Miolo do rosto: semente para escolher a parte conectada que é a cabeça.
-        func seed(_ x0: Float, _ y0: Float) -> Bool {
-            let (x, y) = straight(x0, y0)
-            return abs(x - centerX) < 0.25 * faceWidth && y > faceTop + 0.2 * faceHeight && y < faceBottom - 0.2 * faceHeight
-        }
-    }
-
-    func geometry(width: Int, height: Int) -> Geometry {
-        let uw = Float(transposes ? height : width), uh = Float(transposes ? width : height)
-        let x0 = Float(faceBox.minX) * uw, x1 = Float(faceBox.maxX) * uw
-        let top = (1 - Float(faceBox.maxY)) * uh, bottom = (1 - Float(faceBox.minY)) * uh
-        return Geometry(uprightWidth: uw, uprightHeight: uh, centerX: (x0 + x1) / 2, faceTop: top, faceBottom: bottom,
-                        faceWidth: x1 - x0, faceHeight: bottom - top,
-                        cosRoll: cos(roll * Self.rollSign), sinRoll: sin(roll * Self.rollSign))
-    }
-
-    /// Detecta o maior rosto da imagem (Vision, no aparelho, sem rede).
-    static func detect(handler: VNImageRequestHandler, orientation: CGImagePropertyOrientation) -> HeadRegion? {
-        let request = VNDetectFaceRectanglesRequest()
-        request.revision = VNDetectFaceRectanglesRequestRevision3 // traz a inclinação (roll)
-        guard (try? handler.perform([request])) != nil,
-              let face = request.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height
-                                                    < $1.boundingBox.width * $1.boundingBox.height }),
-              face.confidence > 0.5 else { return nil }
-        return HeadRegion(faceBox: face.boundingBox, orientation: orientation, roll: face.roll?.floatValue ?? 0)
-    }
-
-    static func detect(in image: CGImage, orientation: CGImagePropertyOrientation) -> HeadRegion? {
-        detect(handler: VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:]), orientation: orientation)
-    }
-
-    static func detect(in buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> HeadRegion? {
-        detect(handler: VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation, options: [:]), orientation: orientation)
-    }
+    /// Orientação EXIF que deixa o mapa de profundidade em pé.
+    var orientation: CGImagePropertyOrientation
+    /// Distância focal dividida pelo lado maior do mapa (converte pixels em metros).
+    var focal: Float = HeadCrop.defaultFocal
+    /// Câmera TrueDepth no formato de foto, usada quando o mapa vem sem calibração.
+    static let defaultFocal: Float = 0.92
 }
 
 /// "Filtro de Profundidade": isola o objeto pela distância até a câmera (TrueDepth/LiDAR).
@@ -194,7 +115,9 @@ nonisolated enum DepthMask {
         guard values.count >= 20 else { return nil }
         values.sort()
         let nearest = values[values.count * 5 / 100]
-        return DepthRange(near: max(0.05, nearest - 0.04), far: nearest + thickness)
+        // Só o fundo é excluído. O que estiver mais perto que o centro (um ombro, o nariz fora do centro)
+        // também é objeto: cortar ali abria buracos na máscara.
+        return DepthRange(near: 0.05, far: nearest + thickness)
     }
 
     // MARK: - Máscara
@@ -202,36 +125,57 @@ nonisolated enum DepthMask {
     /// Classifica cada pixel: dentro da faixa, mantém só as partes ligadas ao centro da imagem
     /// (ou a maior parte, se nada tocar o centro), preenche os buracos internos e dilata a borda.
     ///
-    /// Com `head` ("Só cabeça"): corta um pouco abaixo do queixo, acrescenta a calota do cabelo
-    /// e a semente passa a ser o miolo do rosto, então a cabeça sai como uma peça única.
+    /// Com `head` ("Só cabeça"): fica só com os `HeadCrop.height` metros de cima da parte escolhida.
     /// - Returns: máscara de `width × height` bytes (255 = objeto, 0 = fundo).
     static func makeMask(depth: UnsafeBufferPointer<Float>, width: Int, height: Int,
-                         range: DepthRange, dilation: Int = 2, head: HeadRegion? = nil) -> [UInt8] {
+                         range: DepthRange, dilation: Int = 2, head: HeadCrop? = nil) -> [UInt8] {
         let count = width * height
         var mask = [UInt8](repeating: 0, count: count)
         guard count > 0, depth.count >= count else { return mask }
         for i in 0..<count where range.contains(depth[i]) { mask[i] = 1 }
 
-        // Só cabeça: posição de cada pixel na imagem em pé (calculada uma vez)
-        var seed: [Bool]? = nil
+        keepCentralParts(&mask, width: width, height: height, onlyBiggest: head != nil)
         if let head {
-            let g = head.geometry(width: width, height: height)
-            var seeds = [Bool](repeating: false, count: count)
-            let invW = 1 / Float(width), invH = 1 / Float(height)
-            for y in 0..<height {
-                for x in 0..<width {
-                    let (nx, ny) = head.upright((Float(x) + 0.5) * invW, (Float(y) + 0.5) * invH)
-                    let ux = nx * g.uprightWidth, uy = ny * g.uprightHeight
-                    let i = y * width + x
-                    if !g.allowed(ux, uy) { mask[i] = 0; continue }
-                    if g.hair(ux, uy) { mask[i] = 1 }
-                    if mask[i] == 1, g.seed(ux, uy) { seeds[i] = true }
-                }
-            }
-            seed = seeds
+            keepTop(&mask, depth: depth, width: width, height: height, crop: head)
+            // O corte pode soltar pedaços (um ombro mais alto): fica a cabeça, como peça única
+            keepBiggestPart(&mask, width: width, height: height)
         }
+        guard mask.contains(1) else { return mask }
 
-        // Rótulos das partes conectadas (vizinhança 4)
+        fillHoles(&mask, width: width, height: height)
+        for _ in 0..<max(0, dilation) { dilate(&mask, width: width, height: height) }
+        for i in 0..<count where mask[i] != 0 { mask[i] = 255 }
+        return mask
+    }
+
+    /// Zera o que fica mais de `HeadCrop.height` abaixo do ponto mais alto do objeto.
+    private static func keepTop(_ mask: inout [UInt8], depth: UnsafeBufferPointer<Float>, width: Int, height: Int,
+                                crop: HeadCrop) {
+        let transposes = crop.orientation.transposes
+        let uprightHeight = Float(transposes ? width : height)
+        let focal = crop.focal * Float(max(width, height))
+        let invW = 1 / Float(width), invH = 1 / Float(height)
+        // Altura de cada pixel do objeto em metros, com o zero no centro da imagem (para cima = positivo)
+        var heights = [Float](repeating: 0, count: mask.count)
+        var values: [Float] = []
+        for y in 0..<height {
+            for x in 0..<width where mask[y * width + x] == 1 {
+                let i = y * width + x
+                let (_, uy) = crop.orientation.upright((Float(x) + 0.5) * invW, (Float(y) + 0.5) * invH)
+                heights[i] = (0.5 - uy) * uprightHeight * depth[i] / focal
+                values.append(heights[i])
+            }
+        }
+        guard values.count > 50 else { return }
+        values.sort()
+        let top = values[values.count - 1 - values.count / 200] // ignora 0,5% de ruído no alto
+        for i in mask.indices where mask[i] == 1 && heights[i] < top - HeadCrop.height { mask[i] = 0 }
+
+    }
+
+    /// Partes conectadas da máscara (vizinhança 4): rótulo de cada pixel (0 = fundo) e tamanho de cada parte.
+    private static func parts(_ mask: [UInt8], width: Int, height: Int) -> (labels: [Int32], sizes: [Int]) {
+        let count = mask.count
         var labels = [Int32](repeating: 0, count: count)
         var sizes: [Int] = [0]
         var stack: [Int] = []
@@ -251,40 +195,41 @@ nonisolated enum DepthMask {
             }
             sizes.append(size)
         }
-        guard sizes.count > 1 else { return mask }
+        return (labels, sizes)
+    }
 
-        // Partes que tocam a janela central (o objeto que o usuário enquadrou) ou, no "Só cabeça",
-        // o miolo do rosto. Vetor indexado pelo rótulo (mais rápido que um Set, mesmo sem otimização).
+    /// Fica só com a maior parte conectada.
+    private static func keepBiggestPart(_ mask: inout [UInt8], width: Int, height: Int) {
+        let (labels, sizes) = parts(mask, width: width, height: height)
+        guard let biggest = sizes.indices.dropFirst().max(by: { sizes[$0] < sizes[$1] }) else { return }
+        for i in mask.indices { mask[i] = labels[i] == Int32(biggest) ? 1 : 0 }
+    }
+
+    /// Fica com as partes que tocam a janela central (o objeto que o usuário enquadrou); com
+    /// `onlyBiggest`, só com a maior delas.
+    private static func keepCentralParts(_ mask: inout [UInt8], width: Int, height: Int, onlyBiggest: Bool) {
+        let count = mask.count
+        let (labels, sizes) = parts(mask, width: width, height: height)
+        guard sizes.count > 1 else { return }
+        // Vetor indexado pelo rótulo (mais rápido que um Set, mesmo sem otimização)
         var keep = [Bool](repeating: false, count: sizes.count)
         let minSize = max(16, count / 2000) // descarta partes minúsculas do centro (ruído)
-        var keptAny = false
-        if let seed {
-            // Só a maior parte que toca o rosto: a cabeça sai como uma peça única
-            var best = 0
-            for i in 0..<count where seed[i] {
-                let l = Int(labels[i])
-                if l != 0, sizes[l] > sizes[best] { best = l }
+        let cw = max(1, width / 4), ch = max(1, height / 4)
+        for y in (height - ch) / 2..<((height - ch) / 2 + ch) {
+            for x in (width - cw) / 2..<((width - cw) / 2 + cw) {
+                let l = Int(labels[y * width + x])
+                if l != 0, sizes[l] >= minSize { keep[l] = true }
             }
-            if best != 0 { keep[best] = true; keptAny = true }
-        } else {
-            let cw = max(1, width / 4), ch = max(1, height / 4)
-            for y in (height - ch) / 2..<((height - ch) / 2 + ch) {
-                for x in (width - cw) / 2..<((width - cw) / 2 + cw) {
-                    let l = Int(labels[y * width + x])
-                    if l != 0, !keep[l], sizes[l] >= minSize { keep[l] = true; keptAny = true }
-                }
-            }
+        }
+        let keptAny = keep.contains(true)
+        if onlyBiggest, keptAny, let best = keep.indices.filter({ keep[$0] }).max(by: { sizes[$0] < sizes[$1] }) {
+            keep = keep.indices.map { $0 == best }
         }
         // Se nada tocar o centro, fica a maior parte
         if !keptAny, let biggest = sizes.indices.dropFirst().max(by: { sizes[$0] < sizes[$1] }) {
             keep[biggest] = true
         }
         for i in 0..<count { mask[i] = keep[Int(labels[i])] ? 1 : 0 }
-
-        fillHoles(&mask, width: width, height: height)
-        for _ in 0..<max(0, dilation) { dilate(&mask, width: width, height: height) }
-        for i in 0..<count where mask[i] != 0 { mask[i] = 255 }
-        return mask
     }
 
     /// Fundo alcançável a partir da borda continua fundo; o resto (buracos internos) vira objeto.
@@ -378,13 +323,29 @@ nonisolated enum DepthMask {
     // MARK: - Máscara de uma foto (iPhone na captura; Mac para regerar)
 
     /// Mapa de profundidade embutido numa foto HEIC/JPEG, em metros, na orientação do sensor.
-    static func embeddedDepth(_ source: CGImageSource) -> (values: [Float], width: Int, height: Int)? {
+    static func embeddedDepth(_ source: CGImageSource) -> (values: [Float], width: Int, height: Int, focal: Float?)? {
         for type in [kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity] {
             guard let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, type) as? [AnyHashable: Any],
                   let depth = try? AVDepthData(fromDictionaryRepresentation: info) else { continue }
-            return depthValues(depth)
+            let map = depthValues(depth)
+            return (map.values, map.width, map.height, focal(of: depth))
         }
         return nil
+    }
+
+    /// Distância focal dividida pelo lado maior da imagem, pela calibração gravada com a profundidade.
+    static func focal(of depthData: AVDepthData) -> Float? {
+        guard let calibration = depthData.cameraCalibrationData else { return nil }
+        let size = calibration.intrinsicMatrixReferenceDimensions
+        let side = Float(max(size.width, size.height))
+        let f = calibration.intrinsicMatrix.columns.0.x
+        return side > 0 && f > 0 ? f / side : nil
+    }
+
+    /// Orientação EXIF da foto.
+    static func orientation(of source: CGImageSource) -> CGImagePropertyOrientation {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        return (props?[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
     }
 
     /// Copia um `AVDepthData` para um vetor compacto de Float (metros), pegando 1 a cada `step` pixels.
@@ -406,26 +367,12 @@ nonisolated enum DepthMask {
         return (out, w, h)
     }
 
-    /// Procura o rosto numa foto (miniatura na orientação do sensor + orientação EXIF para o Vision).
-    static func detectHead(in source: CGImageSource) -> HeadRegion? {
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let exif = (props?[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
-        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                        kCGImageSourceThumbnailMaxPixelSize: 1024,
-                                        kCGImageSourceCreateThumbnailWithTransform: false]
-        guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return HeadRegion.detect(in: thumb, orientation: exif)
-    }
-
     /// Gera a máscara (PNG) de uma foto com profundidade embutida. No automático, a faixa é calculada
     /// na própria foto; `fallback` é usada se não der. Devolve `nil` se a foto não tem profundidade
     /// ou se a máscara sairia vazia (então a foto vai inteira).
-    /// - Parameter fallbackHead: rosto de uma foto vizinha, usado se o Vision não achar o rosto nesta
-    ///   (perfil, rosto virado): sem ele, o tronco voltaria para a máscara.
-    static func photoMaskPNG(source: CGImageSource, settings: DepthFilterSettings, fallback: DepthRange? = nil,
-                             head detected: HeadRegion?? = nil, fallbackHead: HeadRegion? = nil) -> Data? {
+    static func photoMaskPNG(source: CGImageSource, settings: DepthFilterSettings, fallback: DepthRange? = nil) -> Data? {
         guard let depth = embeddedDepth(source) else { return nil }
-        let head = settings.headOnly ? ((detected ?? detectHead(in: source)) ?? fallbackHead) : nil
+        let head = settings.headOnly ? HeadCrop(orientation: orientation(of: source), focal: depth.focal ?? HeadCrop.defaultFocal) : nil
         return depth.values.withUnsafeBufferPointer { buf -> Data? in
             guard let range = settings.range(depth: buf, width: depth.width, height: depth.height, fallback: fallback) else { return nil }
             let mask = makeMask(depth: buf, width: depth.width, height: depth.height, range: range, head: head)

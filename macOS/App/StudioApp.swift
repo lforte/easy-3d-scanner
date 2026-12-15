@@ -8,7 +8,7 @@ struct StudioApp: App {
     @NSApplicationDelegateAdaptor(StudioAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("Easy 3D Scanner Studio") {
+        WindowGroup("Easy 3d Scanner - Filtro de Profundidade (Studio)") {
             StudioView()
                 .environment(server)
                 .frame(minWidth: 900, minHeight: 560)

@@ -1,96 +1,126 @@
-# Easy 3D Scanner
+# Easy 3D Scanner: fotogrametria com filtro de profundidade
 
-Escaneamento 3D gratuito e de código aberto para iPhone e iPad, com um app companheiro para Mac
-(**Easy 3D Scanner Studio**) que faz a reconstrução em qualidade máxima.
+Branch de teste: `teste/filtro-profundidade`
 
-Meta: ser tão fácil de usar e tão preciso quanto os melhores scanners da App Store, e 100% gratuito.
+Esta branch usa o **mesmo motor do app original**, o `PhotogrammetrySession` da Apple rodando no Mac. A
+diferença é uma só: cada foto vai acompanhada de uma **máscara** que diz o que é objeto e o que é fundo, feita a
+partir da distância medida pela câmera TrueDepth.
 
-## Modos de escaneamento
+O filtro não altera a malha. Ele muda **quais pixels o Mac pode usar** para alinhar as fotos e criar a forma, e
+por isso o resultado pode sair diferente do original. O resto do app é descrito no
+[README da main](https://github.com/lforte/easy-3d-scanner).
 
-| Modo | Sensor | Como funciona | Melhor para |
-|---|---|---|---|
-| **Fotogrametria** | Câmera traseira | Em aparelhos com LiDAR usa a captura guiada do **Object Capture** da Apple (caixa delimitadora, disparo automático, aviso de volta completa). Sem LiDAR, captura por intervalo. Com o **Tapete Easy3D**, qualquer iPhone ganha cobertura guiada, disparo automático e escala real. | Objetos com textura, peças, calçados, estátuas |
-| **TrueDepth** | Câmera frontal + infravermelho | *Rosto instantâneo*: malha facial do ARKit colorida. *Cabeça/objeto*: fotos HEIC com **mapa de profundidade TrueDepth embutido** + fotogrametria. | Rostos, bustos |
-| **LiDAR** | Sensor LiDAR (modelos Pro) | Reconstrução de cena do ARKit em tempo real, colorida com as imagens da câmera; remove piso/paredes pela classificação semântica do ARKit. | Carros, móveis, pessoas, ambientes |
-| **Turntable** | Câmera traseira, iPhone parado | Disparo automático enquanto o objeto gira. A IA do Vision **recorta o objeto do fundo** em cada foto (o fundo parado confundiria a fotogrametria). Com o **Tapete Easy3D**, detecta a volta completa sozinho. | Peças pequenas, miniaturas |
+## Visão geral
 
-### Tapete Easy3D (marcador impresso)
-
-Nos modos **Fotogrametria** e **Turntable** você pode colocar o objeto sobre o **Tapete Easy3D**, um
-marcador circular que o próprio app gera em PDF (A4/Carta de 18 cm ou A3 de 27 cm). O desenho é
-original: um anel codificado de 48 setores, um anel de formas aleatórias e uma área central lisa.
-
-- **Durante a captura**: o ARKit reconhece o tapete e calcula a posição da câmera em relação a ele. O
-  app mostra um radar com 3 alturas × 24 ângulos, fotografa sozinho cada ângulo novo e avisa quando
-  uma volta termina. No turntable o tapete gira junto com o objeto, então a volta completa é
-  detectada automaticamente.
-- **Máscara de cada foto**: tudo fora do tapete e do volume acima dele é ignorado (combinado com o
-  recorte do Vision). O tapete entra na máscara de propósito, porque a textura dele ajuda a alinhar as fotos.
-- **Depois da reconstrução**: as posições de câmera calculadas pela fotogrametria (`.poses`) são
-  comparadas com as medidas pelo tapete. Isso dá **escala real em metros**, deixa o modelo em pé
-  (piso = tapete) e **remove o tapete/piso** automaticamente. Se o erro do ajuste for alto, o alinhamento
-  é descartado e o modelo fica como antes.
-
-Cada foto ganha um arquivo `IMG_0001.mat.json` com a pose da câmera e os intrínsecos. Esses arquivos
-também vão para o Mac quando o processamento é remoto.
-
-### O TrueDepth sozinho basta para objetos?
-
-Não para alta precisão. A malha do ARKit Face Tracking tem só ~1.220 vértices e cobre apenas o rosto.
-Para cabeças completas e objetos, o app combina **fotos da câmera frontal + profundidade TrueDepth**
-(alcance útil de ~20–60 cm) na fotogrametria: a profundidade melhora o alinhamento e dá escala real.
-
-## Inteligência artificial embarcada
-
-- **Object Capture / PhotogrammetrySession** (RealityKit): alinhamento de fotos, nuvem de pontos,
-  malha, textura e separação automática do objeto (`isObjectMaskingEnabled`), tudo com ML on-device.
-- **Vision – `VNGenerateForegroundInstanceMaskRequest`**: segmentação de primeiro plano no Neural Engine (turntable e tapete).
-- **ARKit – rastreamento de imagem**: reconhece o Tapete Easy3D e mede a pose da câmera em relação a ele.
-- **ARKit – classificação de malha**: identifica piso, parede e teto para isolar o objeto no LiDAR.
-- **Apple Intelligence (Foundation Models)** é um modelo de *linguagem*; ele não gera nuvens de pontos.
-  O papel dele no futuro pode ser nomear/descrever modelos automaticamente.
-
-## Processamento no Mac (no lugar de AirPlay/AirDrop)
-
-O AirPlay só transmite áudio/vídeo. O AirDrop não tem API para apps: só funciona pela folha de
-compartilhamento, com toques do usuário a cada envio, e não permite acompanhar o progresso nem
-devolver o modelo pronto. O Easy 3D Scanner usa **Bonjour + TCP (Network.framework)**, com Wi‑Fi
-ponto a ponto habilitado (a mesma tecnologia de rádio do AirDrop):
-
-1. Abra o **Easy 3D Scanner Studio** no Mac (mesma rede Wi‑Fi).
-2. No iPhone, toque em **Mac** e escolha o computador.
-3. Ao processar um projeto, escolha **Processar no Mac**: as fotos são enviadas, o Mac reconstrói em
-   qualidade *completa* (indisponível no iPhone) e devolve o USDZ pronto.
-
-O Studio também processa pastas de fotos locais e exporta em todos os formatos.
-
-## Formatos de exportação
-
-`OBJ` (+MTL+textura) · `FBX` binário 7.4 · `3DS` · `STL` binário (mm) · `3MF` (mm, cores por vértice) · `PLY` binário (malha ou nuvem de pontos)
-
-OBJ e PLY não guardam a unidade no arquivo, então o app deixa escolher: **metros** (Blender, Unity, AR)
-ou **milímetros** (fatiadores como Bambu Studio, PrusaSlicer e Cura).
-
-Todos os exportadores são escritos em Swift puro, sem SDKs de terceiros. Exportações com vários
-arquivos (OBJ, FBX/3DS com textura) são entregues também em `.zip`.
-
-## Estrutura do código
-
-```
-Shared/            Código comum ao iOS e macOS
-  Model/           ScanMesh (malha neutra), ScanMode, MeshLoader (ModelIO), PLYReader
-  Export/          OBJ, FBX, 3DS, STL, 3MF, PLY
-  Reconstruction/  PhotogrammetryEngine, ObjectMasker (IA de recorte)
-  Marker/          Tapete Easy3D: desenho/PDF, pose por foto, máscara, cobertura, alinhamento
-  Network/         ScanLink: protocolo iPhone ⇄ Mac
-  Viewer/          Cena SceneKit (cores por vértice, textura, nuvem de pontos)
-  Util/            BinaryWriter, ZipWriter (DEFLATE + CRC32)
-iOS/               App do iPhone/iPad (captura, biblioteca, visualizador, exportação)
-macOS/             Easy 3D Scanner Studio (servidor e processamento)
-Tests/             Testes dos exportadores e do tapete (rodam no Mac)
+```mermaid
+flowchart TD
+    A[Câmera TrueDepth: foto + profundidade] --> B[1. Faixa de distância do objeto]
+    B --> C[2. Limpeza da máscara]
+    C --> D{Só cabeça?}
+    D -->|sim| E[3. Corte de 26 cm a partir do topo]
+    D -->|não| F[4. Grava IMG_xxxx.depthmask]
+    E --> F
+    F -->|Wi-Fi| G[5. Mac: objectMask + profundidade em cada foto]
+    G --> H[6. PhotogrammetrySession]
+    H --> I[USDZ com textura]
 ```
 
-## Como compilar
+## Como funciona, etapa por etapa
+
+### 1. Faixa de distância (`DepthMask.autoRange`)
+
+No automático, o app procura a superfície mais próxima na região central e mantém só o que está até uma certa
+distância atrás dela. Também dá para definir a distância máxima à mão. Na tela, o fundo que será removido aparece
+em vermelho antes mesmo de a foto ser tirada.
+
+### 2. Limpeza da máscara
+
+O mapa de profundidade tem ruído e falhas, então a máscara passa por quatro ajustes:
+
+- ficam só as partes ligadas ao centro da imagem;
+- buracos internos são preenchidos (o infravermelho falha em cabelo escuro e em brilho);
+- a borda cresce 1 pixel, para não cortar o contorno;
+- máscaras quase vazias são descartadas, e a foto segue inteira.
+
+### 3. Só cabeça (`HeadCrop`)
+
+Mantém **26 cm a partir do ponto mais alto**: a cabeça e o começo do pescoço. A conta é feita em metros, usando a
+distância focal da câmera, e vale para qualquer vista: frente, perfil ou costas.
+
+O tronco sai porque a cabeça se move em relação a ele entre as fotos. A fotogrametria supõe um objeto rígido, e
+duas partes que se mexem de forma diferente deformam o resultado.
+
+### 4. Gravação e envio
+
+A máscara é gravada ao lado da foto como `IMG_xxxx.depthmask`, na mesma orientação do mapa de profundidade, e vai
+para o Mac junto com as fotos.
+
+### 5 e 6. Reconstrução no Mac (`PhotogrammetryEngine`)
+
+Cada foto vira um `PhotogrammetrySample` com imagem, profundidade, gravidade e `objectMask`. Fotos sem máscara
+usam o recorte por IA do Vision. Daí em diante, tudo é feito pela Apple: alinhamento, nuvem de pontos, malha e
+textura.
+
+## Nariz e nuca deformados: o que era
+
+Os primeiros testes saíram com o nariz esticado e a nuca deformada. Havia duas causas.
+
+**1. O tronco na máscara.** Com a cabeça e o tronco juntos, a captura de 186 fotos continua deformada mesmo com a
+máscara certa. Só com a cabeça, as mesmas fotos dão um resultado correto. A explicação mais provável é o movimento
+da cabeça em relação ao tronco durante a captura.
+
+**2. Três erros no "Só cabeça" antigo**, já corrigidos:
+
+| Erro | Efeito |
+|---|---|
+| A largura era limitada pelo retângulo do rosto | De perfil, a nuca ficava fora da máscara |
+| Tudo o que estivesse 4 cm à frente do rosto era descartado | Buracos no ombro |
+| Uma elipse completava o cabelo | Pedaços da parede entravam e manchavam a testa |
+
+## Resultados medidos
+
+Mac mini M4 (16 GB), qualidade máxima. As duas capturas são da mesma pessoa, no mesmo dia.
+
+| | 96 fotos | 186 fotos |
+|---|---|---|
+| Original, sem filtro | 153,7 s, correto | 190,9 s, **5 pedaços soltos** |
+| Filtro, corpo inteiro | 124,8 s, correto | 285,9 s, nariz e nuca deformados |
+| Filtro, só cabeça (atual) | **104,3 s**, forma correta, manchas na nuca | **239,2 s, correto** |
+
+*Os tempos de 186 fotos com filtro foram medidos com duas reconstruções em paralelo. Sozinhas, devem ser menores.*
+
+### Pontos fortes
+
+- Recuperou uma captura que o método original não conseguiu reconstruir.
+- O usuário vê na hora o que será removido.
+- Processar só a cabeça é mais rápido.
+
+### Limitações
+
+- Precisa do Mac.
+- O fundo ainda pode manchar a textura: com 96 fotos, a nuca ficou com manchas coloridas.
+- Funciona melhor com a pessoa parada e sem mudar a expressão.
+- O TrueDepth mede bem só de perto, então o objeto precisa ficar próximo da câmera.
+
+## Como usar
+
+1. Escolha o modo **TrueDepth** e ligue o **Filtro de Profundidade**.
+2. Confira se o fundo está vermelho e o objeto, limpo.
+3. Para rostos e cabeças, deixe **Só cabeça** ligado. Para objetos, desligue.
+4. Capture girando devagar e envie ao Mac.
+
+## Onde está o código
+
+```
+Shared/Reconstruction/DepthMask.swift             Faixa, limpeza, corte da cabeça e gravação da máscara
+Shared/Reconstruction/PhotogrammetryEngine.swift  Entrega as máscaras à fotogrametria
+iOS/Capture/DepthFilterProcessor.swift            Máscara e sobreposição ao vivo
+iOS/Capture/PhotoCaptureView.swift                Controles na tela de captura
+Tests/DepthMaskTests.swift                        Testes da máscara
+```
+
+
+## Como compilar e testar
 
 Requisitos: Xcode 26+ e [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 
@@ -99,35 +129,22 @@ xcodegen generate
 open Easy3DScanner.xcodeproj
 ```
 
-- Defina seu *Team* em Signing & Capabilities e, se quiser, troque os bundle IDs em `project.yml`.
-- A captura exige um **aparelho físico** (o simulador não tem câmera, LiDAR nem TrueDepth).
-- iOS 18+ / macOS 15+. A reconstrução no iPhone só fica disponível quando `PhotogrammetrySession.isSupported`
-  é verdadeiro (pela documentação da Apple, aparelhos com LiDAR e chip A14 ou mais novo). Nos demais, o
-  app oferece o processamento no Mac (Apple Silicon).
-
-Testes:
+Defina o seu *Team* em Signing & Capabilities. A captura exige um iPhone ou iPad com câmera TrueDepth.
+Todas as branches usam o mesmo identificador de app: instalar uma substitui a outra no aparelho.
 
 ```bash
 xcodebuild test -project Easy3DScanner.xcodeproj -scheme Easy3DScannerMac -destination 'platform=macOS'
 ```
 
-## Próximos passos
+## As branches do projeto
 
-- Ícone do app, onboarding com animações e capturas de tela para a App Store
-- Validar o Tapete Easy3D em aparelhos reais (detecção, máscara, escala) e ajustar os limites
-- Gravidade em cada foto (`PhotogrammetrySample.gravity`) também nas capturas sem tapete
-- Registro ICP de vários quadros TrueDepth (fusão de profundidade) sem depender da fotogrametria
-- Teste de oclusão na colorização do LiDAR
-- Edição de malha: recorte por caixa, preenchimento de buracos, decimação
-- Fila de vários trabalhos e retomada de conexão no Studio
-
-## Referências
-
-- [StandardCyborgCocoa](https://github.com/StandardCyborg/StandardCyborgCocoa) – fusão TrueDepth
-- [Open3D_TrueDepth_registration](https://github.com/nghiaho12/Open3D_TrueDepth_registration) – registro ICP
-- [ObjectScanner](https://github.com/burakSahinkaya/ObjectScanner) e [SwiftUI-LiDAR](https://github.com/cedanmisquith/SwiftUI-LiDAR) – exemplos de LiDAR
-- Apple: *Object Capture*, *ARKit Scene Reconstruction*, *Vision*
+| Branch | Conteúdo |
+|---|---|
+| [`main`](https://github.com/lforte/easy-3d-scanner) | App completo, com os métodos escolhidos |
+| [`teste/filtro-profundidade`](https://github.com/lforte/easy-3d-scanner/tree/teste/filtro-profundidade) | Fotogrametria da Apple com máscara de profundidade |
+| [`teste/prototipo-hibrido`](https://github.com/lforte/easy-3d-scanner/tree/teste/prototipo-hibrido) | COLMAP ou ORB + reprojeção, TSDF na GPU e textura no estilo MVS |
+| [`teste/pipeline-3d-scanner`](https://github.com/lforte/easy-3d-scanner/tree/teste/pipeline-3d-scanner) | ORB + ICP + grafo de poses + TSDF |
 
 ## Licença
 
-MIT — veja [LICENSE](LICENSE).
+MIT. Veja [LICENSE](LICENSE).

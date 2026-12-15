@@ -49,6 +49,8 @@ final class StudioJob: Identifiable {
     @ObservationIgnored var hidden = false
 
     var imagesFolder: URL { folder.appendingPathComponent("Images", isDirectory: true) }
+    /// Intermediários da fotogrametria deste trabalho (apagados ao fim do processamento).
+    var photogrammetryWorkFolder: URL { folder.appendingPathComponent("Fotogrametria-temp", isDirectory: true) }
     private var recordURL: URL { folder.appendingPathComponent("job.json") }
     var canReprocess: Bool { !isRunning && !imagesDeleted && receivedImages >= 3 }
 
@@ -126,11 +128,19 @@ final class StudioServer {
         return url
     }()
 
-    init() { loadJobs() }
+    init() {
+        // Ao abrir, nada está sendo processado: limpa temporários que sobraram
+        // (versões antigas no tmp do sistema, ou um processamento interrompido).
+        PhotogrammetryEngine.removeLegacyTemporaries()
+        loadJobs()
+    }
 
     /// Lê os trabalhos salvos em disco (mais recentes primeiro).
     private func loadJobs() {
         let dirs = (try? FileManager.default.contentsOfDirectory(at: workRoot, includingPropertiesForKeys: nil)) ?? []
+        for dir in dirs {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("Fotogrametria-temp", isDirectory: true))
+        }
         jobs = dirs.compactMap { StudioJob(folder: $0) }
             .filter { !$0.hidden }
             .sorted { $0.createdAt > $1.createdAt }
@@ -422,6 +432,7 @@ final class StudioServer {
     func deleteImages(of job: StudioJob) {
         guard !job.isRunning else { return }
         try? FileManager.default.removeItem(at: job.imagesFolder)
+        try? FileManager.default.removeItem(at: job.photogrammetryWorkFolder)
         job.imagesDeleted = true
         job.receivedImages = 0
         job.save()
@@ -460,7 +471,8 @@ final class StudioServer {
         // Nome do arquivo pelo ID: renomear o trabalho não "perde" o modelo
         let output = job.folder.appendingPathComponent("modelo.usdz")
         do {
-            for try await event in PhotogrammetryEngine.reconstruct(imagesFolder: job.imagesFolder, outputURL: output, request: job.request) {
+            for try await event in PhotogrammetryEngine.reconstruct(imagesFolder: job.imagesFolder, outputURL: output, request: job.request,
+                                                                        workFolder: job.photogrammetryWorkFolder) {
                 switch event {
                 case .progress(let f, let s, let r):
                     if f >= 0 { job.fraction = f }

@@ -5,6 +5,7 @@ import CoreVideo
 import ImageIO
 @preconcurrency import AVFoundation
 import simd
+import os
 
 /// Qualidade da reconstrução. No iPhone/iPad só existe "reduzida"; no Mac todas.
 nonisolated enum ReconstructionQuality: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -57,13 +58,66 @@ nonisolated enum PhotogrammetryEngine {
 
     static var isSupported: Bool { PhotogrammetrySession.isSupported }
 
+    /// Pasta onde o `PhotogrammetrySession` grava os temporários quando recebe as fotos uma a uma
+    /// (máscaras, tapete, TrueDepth). Nesse formato ele ignora o `checkpointDirectory`, cria ali uma
+    /// pasta de 2 a 4 GB por sessão e nunca a apaga. Com uma pasta de fotos, o `checkpointDirectory` vale.
+    static var legacyTemporaryRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("com.apple.coreoc.Photogrammetry", isDirectory: true)
+    }
+
+    /// Apaga os temporários deixados por versões antigas. Chamar só quando nenhuma reconstrução estiver rodando.
+    static func removeLegacyTemporaries() {
+        try? FileManager.default.removeItem(at: legacyTemporaryRoot)
+    }
+
+    /// Reconstruções em andamento neste processo e as pastas temporárias que já existiam antes da primeira.
+    private static let temporaries = OSAllocatedUnfairLock(initialState: (running: 0, existing: Set<String>()))
+
+    private static func temporaryFolders() -> Set<String> {
+        Set((try? FileManager.default.contentsOfDirectory(atPath: legacyTemporaryRoot.path)) ?? [])
+    }
+
+    static func beginTemporaries() {
+        temporaries.withLock { state in
+            if state.running == 0 { state.existing = temporaryFolders() }
+            state.running += 1
+        }
+    }
+
+    /// Ao terminar a última reconstrução, apaga só as pastas criadas desde a primeira. Não dá para saber
+    /// qual pasta é de qual sessão, então nada é apagado enquanto outra ainda estiver rodando.
+    static func endTemporaries() {
+        temporaries.withLock { state in
+            state.running -= 1
+            guard state.running == 0 else { return }
+            for name in temporaryFolders().subtracting(state.existing) {
+                try? FileManager.default.removeItem(at: legacyTemporaryRoot.appendingPathComponent(name))
+            }
+        }
+    }
+
     /// Executa a reconstrução das imagens em `imagesFolder` e grava um USDZ em `outputURL`.
-    static func reconstruct(imagesFolder: URL, outputURL: URL,
-                            request: ReconstructionRequest) -> AsyncThrowingStream<ReconstructionEvent, Error> {
+    /// - Parameter workFolder: pasta dos arquivos intermediários da fotogrametria (vários GB). Sem ela,
+    ///   usa uma pasta temporária própria. Em qualquer caso, é apagada ao terminar (com sucesso, erro
+    ///   ou cancelamento): o modelo USDZ final é autocontido e reprocessar começa do zero.
+    static func reconstruct(imagesFolder: URL, outputURL: URL, request: ReconstructionRequest,
+                            workFolder: URL? = nil) -> AsyncThrowingStream<ReconstructionEvent, Error> {
         AsyncThrowingStream { continuation in
+            let work = workFolder ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("Easy3DFotogrametria/\(UUID().uuidString)", isDirectory: true)
             let task = Task.detached(priority: .userInitiated) {
+                beginTemporaries()
+                // Antes de avisar o fim: quem recebe o modelo já encontra o disco limpo
+                func cleanUp() {
+                    try? FileManager.default.removeItem(at: work)
+                    endTemporaries()
+                }
                 do {
                     var config = PhotogrammetrySession.Configuration()
+                    // Intermediários na pasta do trabalho, e não no tmp compartilhado do sistema
+                    try? FileManager.default.removeItem(at: work)
+                    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                    config.checkpointDirectory = work
                     config.sampleOrdering = .sequential
                     config.featureSensitivity = request.highFeatureSensitivity ? .high : .normal
                     config.isObjectMaskingEnabled = true
@@ -125,6 +179,7 @@ nonisolated enum PhotogrammetryEngine {
                         case .processingCancelled:
                             throw CancellationError()
                         case .processingComplete:
+                            cleanUp()
                             if let finishedModel { continuation.yield(.completed(finishedModel)) }
                             continuation.finish()
                             return
@@ -132,8 +187,10 @@ nonisolated enum PhotogrammetryEngine {
                             break
                         }
                     }
+                    cleanUp()
                     continuation.finish()
                 } catch {
+                    cleanUp()
                     continuation.finish(throwing: error)
                 }
             }

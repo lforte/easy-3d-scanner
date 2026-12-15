@@ -1,10 +1,9 @@
 @preconcurrency import AVFoundation
 import CoreImage
 import QuartzCore
-import Vision
 import os
 
-/// Prévia do "Filtro de Profundidade" na câmera TrueDepth, no estilo do 3D Scanner App:
+/// Prévia do "Filtro de Profundidade" na câmera TrueDepth:
 /// fundo excluído em vermelho translúcido, objeto colorido pela distância e contorno branco na borda.
 ///
 /// Sem atraso visível: vídeo e profundidade chegam juntos (`AVCaptureDataOutputSynchronizer`) e o
@@ -40,21 +39,14 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
         var mirrored = true
         /// Última faixa usada (suavizada no automático, para não piscar).
         var range: DepthRange?
-        /// Último rosto encontrado na prévia (e há quantos quadros).
-        var head: HeadRegion?
-        var headAge = 0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private var frameCounter = 0
     /// Última sobreposição (reaproveitada se um quadro vier sem profundidade).
     private var lastOverlay: CIImage?
 
     /// Chamado na thread principal quando a faixa muda de forma visível (para o texto da tela).
     var onRangeChange: (@MainActor @Sendable (DepthRange?) -> Void)?
-    /// Chamado na thread principal quando o rosto aparece ou some (para o texto da tela).
-    var onFaceChange: (@MainActor @Sendable (Bool) -> Void)?
     private var reportedRange: DepthRange?
-    private var reportedFace = false
 
     var settings: DepthFilterSettings {
         get { state.withLock { $0.settings } }
@@ -100,7 +92,7 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
             }
         } else {
             lastOverlay = nil
-            reportIfChanged(range: nil, face: false)
+            reportIfChanged(range: nil)
         }
         present(video: pixelBuffer, overlay: overlay, orientation: orientation, time: video.timestamp)
     }
@@ -108,22 +100,6 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
     /// Calcula a faixa, a máscara e a imagem da sobreposição (já em pé, no tamanho do mapa de profundidade).
     private func makeOverlay(depthData: AVDepthData, video: CVPixelBuffer, orientation: CGImagePropertyOrientation,
                              settings: DepthFilterSettings) -> CIImage? {
-        // Rosto: a cada 3 quadros (o Vision roda no Neural Engine; o rosto quase não muda entre quadros)
-        frameCounter += 1
-        var head: HeadRegion? = nil
-        if settings.headOnly {
-            if frameCounter % 3 == 0 {
-                let found = HeadRegion.detect(in: video, orientation: orientation)
-                state.withLock {
-                    if let found { $0.head = found; $0.headAge = 0 } else { $0.headAge += 1 }
-                }
-            }
-            head = state.withLock { s -> HeadRegion? in
-                guard s.headAge < 6, let h = s.head, h.orientation == orientation else { return nil }
-                return h
-            }
-        }
-
         let (depth, w, h) = DepthMask.depthValues(depthData, step: 2)
         guard w > 2, h > 2 else { return nil }
         let previous = currentRange
@@ -136,11 +112,13 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
             return r
         }
         state.withLock { $0.range = range }
-        reportIfChanged(range: range, face: head != nil)
+        reportIfChanged(range: range)
         guard let range else { return nil }
 
         let image: CGImage? = depth.withUnsafeBufferPointer { buf in
-            let mask = DepthMask.makeMask(depth: buf, width: w, height: h, range: range, dilation: 1, head: head)
+            // Só cabeça: o corte é em metros e vale também sem rosto visível (perfil, costas)
+            let crop = settings.headOnly ? HeadCrop(orientation: orientation, focal: DepthMask.focal(of: depthData) ?? HeadCrop.defaultFocal) : nil
+            let mask = DepthMask.makeMask(depth: buf, width: w, height: h, range: range, dilation: 1, head: crop)
             return Self.overlayImage(depth: buf, mask: mask, width: w, height: h, range: range,
                                      mirrored: orientation == .leftMirrored)
         }
@@ -201,9 +179,9 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
         return buffer
     }
 
-    /// Avisa a tela só quando a faixa muda pelo menos 1 cm ou o rosto aparece/some
+    /// Avisa a tela só quando a faixa muda pelo menos 1 cm
     /// (evita redesenhar o SwiftUI a cada quadro).
-    private func reportIfChanged(range: DepthRange?, face: Bool) {
+    private func reportIfChanged(range: DepthRange?) {
         let changed: Bool
         switch (reportedRange, range) {
         case (nil, nil): changed = false
@@ -213,10 +191,6 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
         if changed {
             reportedRange = range
             if let callback = onRangeChange { Task { @MainActor in callback(range) } }
-        }
-        if face != reportedFace {
-            reportedFace = face
-            if let callback = onFaceChange { Task { @MainActor in callback(face) } }
         }
     }
 
@@ -228,7 +202,9 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
         // Retrato: largura de saída = altura do sensor
         let ow = h, oh = w
         var pixels = [UInt8](repeating: 0, count: ow * oh * 4)
-        let span = max(0.01, range.far - range.near)
+        // Cores só nos últimos 40 cm da faixa, onde está o objeto
+        let near = max(range.near, range.far - 0.4)
+        let span = max(0.01, range.far - near)
         mask.withUnsafeBufferPointer { m in
             pixels.withUnsafeMutableBufferPointer { px in
                 for y in 0..<h {
@@ -247,7 +223,7 @@ nonisolated final class DepthFilterProcessor: NSObject, AVCaptureDataOutputSynch
                                 r = 1; g = 1; b = 1; a = 0.95 // contorno
                             } else {
                                 let z = depth[i]
-                                let t = z.isFinite && z > 0 ? min(1, max(0, (z - range.near) / span)) : 1
+                                let t = z.isFinite && z > 0 ? min(1, max(0, (z - near) / span)) : 1
                                 (r, g, b) = colorMap(t)
                                 a = 0.4
                             }

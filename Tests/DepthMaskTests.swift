@@ -18,12 +18,13 @@ struct DepthMaskTests {
         return (d, w, h)
     }
 
-    @Test func autoRangeStartsAtNearestCenterSurface() throws {
+    @Test func autoRangeExcludesOnlyTheBackground() throws {
         let s = scene()
         let range = try #require(s.depth.withUnsafeBufferPointer {
             DepthMask.autoRange(depth: $0, width: s.w, height: s.h, thickness: 0.3)
         })
-        #expect(abs(range.near - 0.36) < 0.02)
+        // O que estiver mais perto que o centro (um ombro) continua sendo objeto
+        #expect(range.contains(0.25))
         #expect(abs(range.far - 0.70) < 0.02)
     }
 
@@ -74,64 +75,54 @@ struct DepthMaskTests {
     }
 }
 
-/// Modo "Só cabeça": corte abaixo do queixo, calota do cabelo e cabeça como peça única.
+/// Modo "Só cabeça": corte em metros a partir do alto, igual de frente, de perfil e de costas.
 struct HeadOnlyMaskTests {
 
-    /// Pessoa "em pé" de 80×100: cabeça a 0,40 m, pescoço a 0,42 m, tronco a 0,45 m, parede a 1,2 m.
-    /// O alto do cabelo não tem medida (NaN), como acontece com o TrueDepth.
+    /// Pessoa "em pé" de 80×100 a ~0,45 m, com focal de 92 pixels (1 pixel ≈ 5 mm):
+    /// cabeça de 24 × 18 cm, pescoço, tronco e parede a 1,2 m. De perfil a nuca vai longe do rosto.
     private func uprightDepth(_ x: Int, _ y: Int) -> Float {
-        let dx = Float(x - 40), dy = Float(y - 35)
-        if y >= 20, dx * dx + dy * dy <= 15 * 15 { return 0.40 }
-        if y >= 12, y < 20, dx * dx + dy * dy <= 23 * 23, abs(dx) < 14 { return .nan } // cabelo
-        if x >= 35, x < 45, y >= 48, y < 60 { return 0.42 }
-        if x >= 10, x < 70, y >= 60 { return 0.45 }
+        let dx = Float(x - 40) / 18, dy = Float(y - 32) / 24
+        if dx * dx + dy * dy <= 1 { return 0.45 }        // cabeça: y 8…56
+        if x >= 32, x < 48, y >= 50, y < 68 { return 0.46 } // pescoço
+        if x >= 8, x < 72, y >= 68 { return 0.42 }       // tronco, mais perto que a cabeça
         return 1.2
     }
 
-    /// Rosto de x 28…52 e y 25…50 (em pé, origem em cima), no formato do Vision (origem embaixo).
-    private let face = CGRect(x: 28.0 / 80, y: 1 - 50.0 / 100, width: 24.0 / 80, height: 25.0 / 100)
-
-    @Test func cutsBelowChinAndAddsHair() {
-        let w = 80, h = 100
-        var depth = [Float](repeating: 0, count: w * h)
-        for y in 0..<h { for x in 0..<w { depth[y * w + x] = uprightDepth(x, y) } }
-        let range = DepthRange(near: 0.3, far: 0.7)
-        let head = HeadRegion(faceBox: face, orientation: .up)
-        let mask = depth.withUnsafeBufferPointer {
-            DepthMask.makeMask(depth: $0, width: w, height: h, range: range, dilation: 0, head: head)
-        }
-        func at(_ x: Int, _ y: Int) -> UInt8 { mask[y * w + x] }
-        #expect(at(40, 35) == 255) // rosto
-        #expect(at(40, 15) == 255) // alto do cabelo, sem medida
-        #expect(at(40, 58) == 0)   // pescoço abaixo do corte
-        #expect(at(40, 80) == 0)   // tronco
-        #expect(at(5, 5) == 0)     // parede
-
-        // Sem o modo "Só cabeça", pescoço e tronco entram
-        let full = depth.withUnsafeBufferPointer {
-            DepthMask.makeMask(depth: $0, width: w, height: h, range: range, dilation: 0)
-        }
-        #expect(full[80 * w + 40] == 255)
-    }
-
-    /// Mesma cena gravada pelo sensor deitado (EXIF 6 = `.right`, como o TrueDepth em retrato).
-    @Test func worksInSensorOrientation() {
+    private func mask(_ orientation: CGImagePropertyOrientation) -> UprightMask {
         let uw = 80, uh = 100
-        let w = uh, h = uw // bruto: paisagem
+        let sensor = orientation == .right
+        let w = sensor ? uh : uw, h = sensor ? uw : uh
         var depth = [Float](repeating: 0, count: w * h)
-        // `.right`: em pé (ux, uy) = (h - 1 - y, x)
-        for y in 0..<h { for x in 0..<w { depth[y * w + x] = uprightDepth(h - 1 - y, x) } }
-        let head = HeadRegion(faceBox: face, orientation: .right)
-        let mask = depth.withUnsafeBufferPointer {
-            DepthMask.makeMask(depth: $0, width: w, height: h, range: DepthRange(near: 0.3, far: 0.7), dilation: 0, head: head)
+        for y in 0..<h {
+            for x in 0..<w {
+                // `.right`: em pé (ux, uy) = (h - 1 - y, x)
+                let ux = sensor ? h - 1 - y : x, uy = sensor ? x : y
+                depth[y * w + x] = uprightDepth(ux, uy)
+            }
         }
-        // Ponto em pé (ux, uy) → bruto (x = uy, y = h - 1 - ux)
-        func at(_ ux: Int, _ uy: Int) -> UInt8 { mask[(h - 1 - ux) * w + uy] }
-        #expect(at(40, 35) == 255)
-        #expect(at(40, 15) == 255)
-        #expect(at(40, 58) == 0)
-        #expect(at(40, 80) == 0)
+        let head = HeadCrop(orientation: orientation, focal: 0.92)
+        let m = depth.withUnsafeBufferPointer {
+            DepthMask.makeMask(depth: $0, width: w, height: h, range: DepthRange(near: 0.05, far: 0.8), dilation: 0, head: head)
+        }
+        return UprightMask(mask: m, width: w, height: h, sensor: sensor)
     }
+
+    /// Lê a máscara pelas coordenadas da imagem em pé.
+    struct UprightMask {
+        var mask: [UInt8], width: Int, height: Int, sensor: Bool
+        func at(_ ux: Int, _ uy: Int) -> UInt8 { sensor ? mask[(height - 1 - ux) * width + uy] : mask[uy * width + ux] }
+    }
+
+    @Test(arguments: [CGImagePropertyOrientation.up, .right]) func keepsWholeHeadAndDropsTorso(_ o: CGImagePropertyOrientation) {
+        let m = mask(o)
+        #expect(m.at(40, 32) == 255)  // centro da cabeça
+        #expect(m.at(24, 32) == 255)  // lado esquerdo (a nuca, de perfil)
+        #expect(m.at(56, 32) == 255)  // lado direito
+        #expect(m.at(40, 54) == 255)  // queixo e começo do pescoço
+        #expect(m.at(40, 85) == 0)    // tronco, mesmo estando mais perto que a cabeça
+        #expect(m.at(3, 5) == 0)      // parede
+    }
+
 }
 
 /// Reprocessa uma captura real com as máscaras novas, sem a interface. Só roda com
@@ -149,8 +140,7 @@ struct ReprocessCaptureTests {
         try FileManager.default.createDirectory(at: previews, withIntermediateDirectories: true)
 
         // Copia fotos e gravidade (a máscara antiga fica de fora) e gera as máscaras novas
-        var faces = 0, masks = 0
-        var lastHead: HeadRegion?
+        var masks = 0
         let photos = PhotogrammetryEngine.imageURLs(in: source)
         for (i, photo) in photos.enumerated() {
             let dest = images.appendingPathComponent(photo.lastPathComponent)
@@ -159,19 +149,13 @@ struct ReprocessCaptureTests {
             if FileManager.default.fileExists(atPath: gravity.path) {
                 try FileManager.default.copyItem(at: gravity, to: GravityInfo.sidecarURL(forImage: dest))
             }
-            guard let src = CGImageSourceCreateWithURL(dest as CFURL, nil) else { continue }
-            // Como no iPhone: sem rosto nesta foto, vale o da foto anterior
-            let detected = DepthMask.detectHead(in: src)
-            if detected != nil { faces += 1 }
-            if let png = DepthMask.photoMaskPNG(source: src, settings: DepthFilterSettings(), head: .some(detected),
-                                                fallbackHead: lastHead) {
-                try png.write(to: DepthMask.sidecarURL(forImage: dest))
-                masks += 1
-                if i % 30 == 0 || i == 121 || i == 61 { try png.write(to: previews.appendingPathComponent(photo.deletingPathExtension().lastPathComponent + "_mask.png")) }
-            }
-            if let detected { lastHead = detected }
+            guard let src = CGImageSourceCreateWithURL(dest as CFURL, nil),
+                  let png = DepthMask.photoMaskPNG(source: src, settings: DepthFilterSettings()) else { continue }
+            try png.write(to: DepthMask.sidecarURL(forImage: dest))
+            masks += 1
+            if i % 30 == 0 { try png.write(to: previews.appendingPathComponent(photo.deletingPathExtension().lastPathComponent + "_mask.png")) }
         }
-        print("REPROCESS fotos=\(photos.count) rostos=\(faces) mascaras=\(masks)")
+        print("REPROCESS fotos=\(photos.count) mascaras=\(masks)")
         if env["EASY3D_MASKS_ONLY"] != nil { return }
 
         let model = out.appendingPathComponent("modelo.usdz")
