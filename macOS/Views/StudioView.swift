@@ -81,7 +81,7 @@ struct StudioView: View {
     private var localPanel: some View {
         Form {
             Section {
-                Text("Easy 3D Scanner Studio").font(.largeTitle.bold())
+                Text("Easy 3d Scanner - ORB + ICP + TSDF").font(.largeTitle.bold())
                 Text("Receba fotos do iPhone/iPad automaticamente pela rede, ou processe uma pasta de fotos deste Mac.")
                     .foregroundStyle(.secondary)
             }

@@ -2,7 +2,7 @@ import Testing
 import Foundation
 import simd
 
-/// Testes da pipeline no estilo do 3D Scanner App: ORB, casamento, RANSAC, grafo de poses e a
+/// Testes da pipeline por ICP + grafo de poses: ORB, casamento, RANSAC, grafo de poses e a
 /// pipeline completa numa cena sintética com textura (renderizada por "ray marching").
 nonisolated struct ScannerPipelineTests {
 

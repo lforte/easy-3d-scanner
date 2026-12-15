@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-/// Ajustes da pipeline no estilo do 3D Scanner App (Laan Labs).
+/// Ajustes da pipeline por ICP + grafo de poses.
 nonisolated struct ScannerPipelineSettings: Sendable {
     /// Recorte do objeto, ICP e TSDF (os mesmos da fusão de profundidade do protótipo).
     var depth = DepthFusionSettings()
@@ -104,7 +104,7 @@ nonisolated struct ScannerPipelineResult: Sendable {
     var report: ScannerPipelineReport
 }
 
-/// Protótipo da pipeline de reconstrução TrueDepth do 3D Scanner App, com as mesmas 6 etapas:
+/// Protótipo da pipeline de reconstrução TrueDepth por ICP + grafo de poses, em 6 etapas:
 ///
 /// 1. **Alinhamento aproximado** ("rough alignment"): poses da câmera do ARKit quando a captura
 ///    as traz (`IMG_xxxx.pose.json`); senão, uma estimativa pelo centroide do objeto;

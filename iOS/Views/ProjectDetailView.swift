@@ -145,7 +145,7 @@ struct ProjectDetailView: View {
                     .disabled(!hasDepthPhotos)
                     Toggle("Só a cabeça (ignora o tronco)", isOn: $pipelineHeadOnly)
                     Text(hasDepthPhotos
-                         ? "Protótipo: pontos de interesse (ORB) + ICP + grafo de poses + TSDF + textura, como o 3D Scanner App. Não muda o processamento no Mac."
+                         ? "Protótipo: pontos de interesse (ORB) + ICP + grafo de poses + TSDF + textura. Não muda o processamento no Mac."
                          : "Precisa de fotos com profundidade (modo TrueDepth).")
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: {
@@ -164,7 +164,7 @@ struct ProjectDetailView: View {
         }
     }
 
-    /// Pipeline em teste (estilo 3D Scanner App) no próprio aparelho. Salva o modelo como OBJ texturizado.
+    /// Pipeline em teste (ORB + ICP + grafo de poses + TSDF) no próprio aparelho. Salva o modelo como OBJ texturizado.
     private func startScannerPipeline(_ project: ScanProject) {
         errorMessage = nil
         log.removeAll()

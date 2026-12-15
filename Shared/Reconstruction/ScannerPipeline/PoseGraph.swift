@@ -22,7 +22,7 @@ nonisolated struct PoseGraphEdge: Sendable {
     var isICP = true
 }
 
-/// Otimização global das poses (o "cloud alignment" do 3D Scanner App, no estilo de Choi, Zhou e
+/// Otimização global das poses (no estilo de Choi, Zhou e
 /// Koltun, 2015): ajusta todas as poses ao mesmo tempo para que os pares de pontos de todas as
 /// ligações coincidam, espalhando a deriva acumulada e fechando os laços.
 ///
