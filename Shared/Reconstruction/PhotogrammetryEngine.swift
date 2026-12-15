@@ -5,6 +5,7 @@ import CoreVideo
 import ImageIO
 @preconcurrency import AVFoundation
 import simd
+import os
 
 /// Qualidade da reconstrução. No iPhone/iPad só existe "reduzida"; no Mac todas.
 nonisolated enum ReconstructionQuality: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -57,8 +58,9 @@ nonisolated enum PhotogrammetryEngine {
 
     static var isSupported: Bool { PhotogrammetrySession.isSupported }
 
-    /// Pasta onde versões antigas do app deixavam os temporários da fotogrametria
-    /// (o `PhotogrammetrySession` cria ali uma pasta por sessão e nunca a apaga).
+    /// Pasta onde o `PhotogrammetrySession` grava os temporários quando recebe as fotos uma a uma
+    /// (máscaras, tapete, TrueDepth). Nesse formato ele ignora o `checkpointDirectory`, cria ali uma
+    /// pasta de 2 a 4 GB por sessão e nunca a apaga. Com uma pasta de fotos, o `checkpointDirectory` vale.
     static var legacyTemporaryRoot: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("com.apple.coreoc.Photogrammetry", isDirectory: true)
     }
@@ -66,6 +68,32 @@ nonisolated enum PhotogrammetryEngine {
     /// Apaga os temporários deixados por versões antigas. Chamar só quando nenhuma reconstrução estiver rodando.
     static func removeLegacyTemporaries() {
         try? FileManager.default.removeItem(at: legacyTemporaryRoot)
+    }
+
+    /// Reconstruções em andamento neste processo e as pastas temporárias que já existiam antes da primeira.
+    private static let temporaries = OSAllocatedUnfairLock(initialState: (running: 0, existing: Set<String>()))
+
+    private static func temporaryFolders() -> Set<String> {
+        Set((try? FileManager.default.contentsOfDirectory(atPath: legacyTemporaryRoot.path)) ?? [])
+    }
+
+    static func beginTemporaries() {
+        temporaries.withLock { state in
+            if state.running == 0 { state.existing = temporaryFolders() }
+            state.running += 1
+        }
+    }
+
+    /// Ao terminar a última reconstrução, apaga só as pastas criadas desde a primeira. Não dá para saber
+    /// qual pasta é de qual sessão, então nada é apagado enquanto outra ainda estiver rodando.
+    static func endTemporaries() {
+        temporaries.withLock { state in
+            state.running -= 1
+            guard state.running == 0 else { return }
+            for name in temporaryFolders().subtracting(state.existing) {
+                try? FileManager.default.removeItem(at: legacyTemporaryRoot.appendingPathComponent(name))
+            }
+        }
     }
 
     /// Executa a reconstrução das imagens em `imagesFolder` e grava um USDZ em `outputURL`.
@@ -78,7 +106,12 @@ nonisolated enum PhotogrammetryEngine {
             let work = workFolder ?? FileManager.default.temporaryDirectory
                 .appendingPathComponent("Easy3DFotogrametria/\(UUID().uuidString)", isDirectory: true)
             let task = Task.detached(priority: .userInitiated) {
-                defer { try? FileManager.default.removeItem(at: work) }
+                beginTemporaries()
+                // Antes de avisar o fim: quem recebe o modelo já encontra o disco limpo
+                func cleanUp() {
+                    try? FileManager.default.removeItem(at: work)
+                    endTemporaries()
+                }
                 do {
                     var config = PhotogrammetrySession.Configuration()
                     // Intermediários na pasta do trabalho, e não no tmp compartilhado do sistema
@@ -143,6 +176,7 @@ nonisolated enum PhotogrammetryEngine {
                         case .processingCancelled:
                             throw CancellationError()
                         case .processingComplete:
+                            cleanUp()
                             if let finishedModel { continuation.yield(.completed(finishedModel)) }
                             continuation.finish()
                             return
@@ -150,8 +184,10 @@ nonisolated enum PhotogrammetryEngine {
                             break
                         }
                     }
+                    cleanUp()
                     continuation.finish()
                 } catch {
+                    cleanUp()
                     continuation.finish(throwing: error)
                 }
             }
