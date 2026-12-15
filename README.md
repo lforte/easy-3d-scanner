@@ -10,7 +10,7 @@ Meta: ser tão fácil de usar e tão preciso quanto os melhores scanners da App 
 | Modo | Sensor | Como funciona | Melhor para |
 |---|---|---|---|
 | **Fotogrametria** | Câmera traseira | Em aparelhos com LiDAR usa a captura guiada do **Object Capture** da Apple (caixa delimitadora, disparo automático, aviso de volta completa). Sem LiDAR, captura por intervalo. Com o **Tapete Easy3D**, qualquer iPhone ganha cobertura guiada, disparo automático e escala real. | Objetos com textura, peças, calçados, estátuas |
-| **TrueDepth** | Câmera frontal + infravermelho | *Rosto instantâneo*: malha facial do ARKit colorida. *Cabeça/objeto*: fotos HEIC com **mapa de profundidade TrueDepth embutido** + fotogrametria. | Rostos, bustos |
+| **TrueDepth** | Câmera frontal + infravermelho | *Rosto instantâneo*: malha facial do ARKit colorida. *Cabeça/objeto*: fotos HEIC com **mapa de profundidade TrueDepth embutido**, reconstruídas no próprio iPhone (14–40 s) ou no Mac em qualidade máxima. | Rostos, bustos |
 | **LiDAR** | Sensor LiDAR (modelos Pro) | Reconstrução de cena do ARKit em tempo real, colorida com as imagens da câmera; remove piso/paredes pela classificação semântica do ARKit. | Carros, móveis, pessoas, ambientes |
 | **Turntable** | Câmera traseira, iPhone parado | Disparo automático enquanto o objeto gira. A IA do Vision **recorta o objeto do fundo** em cada foto (o fundo parado confundiria a fotogrametria). Com o **Tapete Easy3D**, detecta a volta completa sozinho. | Peças pequenas, miniaturas |
 
@@ -34,11 +34,37 @@ original: um anel codificado de 48 setores, um anel de formas aleatórias e uma 
 Cada foto ganha um arquivo `IMG_0001.mat.json` com a pose da câmera e os intrínsecos. Esses arquivos
 também vão para o Mac quando o processamento é remoto.
 
-### O TrueDepth sozinho basta para objetos?
+### TrueDepth: três formas de processar
 
-Não para alta precisão. A malha do ARKit Face Tracking tem só ~1.220 vértices e cobre apenas o rosto.
-Para cabeças completas e objetos, o app combina **fotos da câmera frontal + profundidade TrueDepth**
-(alcance útil de ~20–60 cm) na fotogrametria: a profundidade melhora o alinhamento e dá escala real.
+As mesmas fotos podem ser processadas de três jeitos. Você captura uma vez e pode comparar os resultados:
+
+| Onde | Método | Como alinha as fotos | Tempo com 96 fotos |
+|---|---|---|---|
+| iPhone | **ORB + RANSAC + TSDF** | Compara todas as fotos entre si pelos detalhes da imagem e ajusta tudo pela reprojeção | 14 s |
+| iPhone | **ORB + ICP + Grafo de poses + TSDF** | Alinha as fotos vizinhas também pela forma, fecha a volta e otimiza o conjunto | 41 s |
+| Mac | **Fotogrametria + profundidade** | Object Capture da Apple, com a profundidade TrueDepth e a gravidade de cada foto | 131 s |
+
+*Medido num iPhone 17 e num Mac mini M4.*
+
+- Os dois métodos do iPhone funcionam **sem LiDAR, sem Mac e sem internet**. A fotogrametria da Apple no iPhone
+  exige LiDAR, por isso eles foram escritos do zero em Swift e Metal.
+- O primeiro é mais rápido. O segundo aproveita mais fotos em áreas com poucos detalhes, como a nuca.
+- Nos dois, a profundidade é fundida num volume **TSDF**, a malha sai por *Surface Nets* e cada parte recebe a
+  textura da melhor foto, com emendas niveladas. O modelo sai no tamanho real.
+- O Mac continua sendo a referência de qualidade, com mais detalhes finos e a malha mais fechada.
+- Ao terminar, o iPhone mostra um relatório com o tempo de cada etapa.
+
+A malha do ARKit (*Rosto instantâneo*) tem só cerca de 1.220 vértices e cobre apenas o rosto, mas fica pronta na hora.
+
+### Branches de estudo
+
+Os métodos foram desenvolvidos e comparados em branches separadas, cada uma com um README que explica o pipeline:
+
+| Branch | Pipeline |
+|---|---|
+| [`teste/prototipo-hibrido`](https://github.com/lforte/easy-3d-scanner/tree/teste/prototipo-hibrido) | COLMAP (Mac) ou ORB + reprojeção, com TSDF na GPU |
+| [`teste/pipeline-3d-scanner`](https://github.com/lforte/easy-3d-scanner/tree/teste/pipeline-3d-scanner) | ORB + ICP + grafo de poses + TSDF |
+| [`teste/filtro-profundidade`](https://github.com/lforte/easy-3d-scanner/tree/teste/filtro-profundidade) | Fotogrametria da Apple com máscara de profundidade em cada foto |
 
 ## Inteligência artificial embarcada
 
@@ -81,13 +107,14 @@ Shared/            Código comum ao iOS e macOS
   Model/           ScanMesh (malha neutra), ScanMode, MeshLoader (ModelIO), PLYReader
   Export/          OBJ, FBX, 3DS, STL, 3MF, PLY
   Reconstruction/  PhotogrammetryEngine, ObjectMasker (IA de recorte)
+    DepthFusion/   Reconstrução TrueDepth no iPhone: ORB, RANSAC, ICP, grafo de poses, TSDF (Metal), textura
   Marker/          Tapete Easy3D: desenho/PDF, pose por foto, máscara, cobertura, alinhamento
   Network/         ScanLink: protocolo iPhone ⇄ Mac
   Viewer/          Cena SceneKit (cores por vértice, textura, nuvem de pontos)
   Util/            BinaryWriter, ZipWriter (DEFLATE + CRC32)
 iOS/               App do iPhone/iPad (captura, biblioteca, visualizador, exportação)
 macOS/             Easy 3D Scanner Studio (servidor e processamento)
-Tests/             Testes dos exportadores e do tapete (rodam no Mac)
+Tests/             Testes dos exportadores, do tapete e da reconstrução (rodam no Mac)
 ```
 
 ## Como compilar
@@ -103,7 +130,8 @@ open Easy3DScanner.xcodeproj
 - A captura exige um **aparelho físico** (o simulador não tem câmera, LiDAR nem TrueDepth).
 - iOS 18+ / macOS 15+. A reconstrução no iPhone só fica disponível quando `PhotogrammetrySession.isSupported`
   é verdadeiro (pela documentação da Apple, aparelhos com LiDAR e chip A14 ou mais novo). Nos demais, o
-  app oferece o processamento no Mac (Apple Silicon).
+  app oferece o processamento no Mac (Apple Silicon). As fotos TrueDepth são processadas em qualquer aparelho
+  com Face ID.
 
 Testes:
 
@@ -116,7 +144,7 @@ xcodebuild test -project Easy3DScanner.xcodeproj -scheme Easy3DScannerMac -desti
 - Ícone do app, onboarding com animações e capturas de tela para a App Store
 - Validar o Tapete Easy3D em aparelhos reais (detecção, máscara, escala) e ajustar os limites
 - Gravidade em cada foto (`PhotogrammetrySample.gravity`) também nas capturas sem tapete
-- Registro ICP de vários quadros TrueDepth (fusão de profundidade) sem depender da fotogrametria
+- Gravação contínua de profundidade TrueDepth (vídeo), para ter mais quadros e alinhamento mais estável
 - Teste de oclusão na colorização do LiDAR
 - Edição de malha: recorte por caixa, preenchimento de buracos, decimação
 - Fila de vários trabalhos e retomada de conexão no Studio
@@ -124,6 +152,7 @@ xcodebuild test -project Easy3DScanner.xcodeproj -scheme Easy3DScannerMac -desti
 ## Referências
 
 - [StandardCyborgCocoa](https://github.com/StandardCyborg/StandardCyborgCocoa) – fusão TrueDepth
+- [mvs-texturing](https://github.com/nmoehrle/mvs-texturing) – escolha de fotos e nivelamento de emendas da textura
 - [Open3D_TrueDepth_registration](https://github.com/nghiaho12/Open3D_TrueDepth_registration) – registro ICP
 - [ObjectScanner](https://github.com/burakSahinkaya/ObjectScanner) e [SwiftUI-LiDAR](https://github.com/cedanmisquith/SwiftUI-LiDAR) – exemplos de LiDAR
 - Apple: *Object Capture*, *ARKit Scene Reconstruction*, *Vision*

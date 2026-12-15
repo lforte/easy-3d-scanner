@@ -251,7 +251,7 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
 }
 
 /// Gerador pseudoaleatório determinístico (mesmo desenho em qualquer aparelho e versão do sistema).
-nonisolated struct SplitMix64 {
+nonisolated struct SplitMix64: RandomNumberGenerator {
     private var state: UInt64
     init(seed: UInt64) { state = seed }
     mutating func next() -> UInt64 {

@@ -17,6 +17,13 @@ struct ProjectDetailView: View {
     @State private var renaming: ScanProject?
     /// Projeto recebendo mais fotos (abre a tela de captura)
     @State private var addingPhotos: ScanProject?
+    /// As fotos trazem mapa de profundidade (TrueDepth): habilita a reconstrução local por profundidade.
+    @State private var hasDepthPhotos = false
+    /// Método escolhido para processar o TrueDepth neste aparelho.
+    @AppStorage("depthReconstructionMethod") private var depthMethod = DepthReconstructionMethod.reprojection
+    /// Só a parte de cima (cabeça) ou o objeto inteiro.
+    @AppStorage("depthReconstructionHeadOnly") private var headOnly = true
+    @State private var report: ReconstructionReport?
 
     private var project: ScanProject? { library.projects.first { $0.id == projectID } }
     private let caps = DeviceCapabilities.current
@@ -40,9 +47,25 @@ struct ProjectDetailView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Renomear", systemImage: "pencil") { renaming = project }
                 }
+                if project.hasModel, ReconstructionReport.exists(in: library.modelFolder(for: project)) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Relatório", systemImage: "stopwatch") {
+                            report = ReconstructionReport(modelFolder: library.modelFolder(for: project))
+                        }
+                    }
+                }
             }
         }
         .renameProjectAlert($renaming)
+        .task(id: projectID) {
+            // Verifica fora da thread principal se as fotos trazem profundidade
+            guard let project, project.mode == .trueDepth else { return }
+            let images = PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project))
+            hasDepthPhotos = await Task.detached(priority: .utility) {
+                images.count >= 3 && images.prefix(12).contains { CaptureFrameIO.depthData(from: $0) != nil }
+            }.value
+        }
+        .sheet(item: $report) { ReconstructionReportView(report: $0) }
         .onDisappear { job?.cancel() }
         .sheet(isPresented: $showMacLink) { MacLinkView() }
         .fullScreenCover(item: $addingPhotos) { project in
@@ -92,16 +115,21 @@ struct ProjectDetailView: View {
                     Button("Cancelar", role: .destructive) { job?.cancel(); job = nil }
                 }
             } else {
-                Section("Gerar modelo 3D") {
-                    Button {
-                        start(project, remote: false)
-                    } label: {
-                        Label("Processar neste aparelho", systemImage: "iphone")
-                    }
-                    .disabled(!caps.supportsOnDeviceReconstruction)
-                    if !caps.supportsOnDeviceReconstruction {
-                        Text("Este aparelho não suporta reconstrução local (requer LiDAR). Use o Mac.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                if hasDepthPhotos {
+                    depthSection(project)
+                }
+                Section(hasDepthPhotos ? "No Mac (qualidade máxima)" : "Gerar modelo 3D") {
+                    if !hasDepthPhotos {
+                        Button {
+                            start(project, remote: false)
+                        } label: {
+                            Label("Processar neste aparelho", systemImage: "iphone")
+                        }
+                        .disabled(!caps.supportsOnDeviceReconstruction)
+                        if !caps.supportsOnDeviceReconstruction {
+                            Text("Este aparelho não suporta reconstrução local (requer LiDAR). Use o Mac.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
 
                     if macLink.isConnected {
@@ -131,6 +159,70 @@ struct ProjectDetailView: View {
         }
     }
 
+    /// TrueDepth neste aparelho: escolha do método e do que reconstruir.
+    private func depthSection(_ project: ScanProject) -> some View {
+        Section("Neste aparelho (rápido)") {
+            Picker("Método", selection: $depthMethod) {
+                ForEach(DepthReconstructionMethod.allCases) { method in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(method.title)
+                        Text(method.explanation).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .tag(method)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            Toggle("Só a cabeça (ignora o tronco)", isOn: $headOnly)
+            Button {
+                startDepthReconstruction(project)
+            } label: {
+                Label("Processar neste aparelho", systemImage: "iphone")
+            }
+        }
+    }
+
+    /// Reconstrói no próprio aparelho com a profundidade TrueDepth, salva o modelo como OBJ texturizado
+    /// e mostra o tempo de cada etapa.
+    private func startDepthReconstruction(_ project: ScanProject) {
+        errorMessage = nil
+        log.removeAll()
+        fraction = 0
+        stage = nil
+        remaining = nil
+        let folder = library.modelFolder(for: project)
+        // Modelo novo: a versão editada do anterior não vale mais
+        MeshArchive.delete(in: folder)
+        ReconstructionReport.delete(in: folder)
+        let images = PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project))
+        let method = depthMethod, headOnly = headOnly
+        let textureFolder = FileManager.default.temporaryDirectory.appendingPathComponent("textura-\(UUID().uuidString)")
+        let (stream, continuation) = AsyncStream<(Double, String)>.makeStream()
+        let work = Task.detached(priority: .userInitiated) { () throws -> DepthReconstructionMethod.Output in
+            defer { continuation.finish() }
+            return try method.reconstruct(images: images, headOnly: headOnly, textureFolder: textureFolder) { f, s in
+                continuation.yield((f, s))
+            }
+        }
+        job = Task {
+            let updates = Task { for await (f, s) in stream { fraction = f; stage = s } }
+            do {
+                let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                updates.cancel()
+                let current = library.projects.first { $0.id == project.id } ?? project
+                _ = try library.storeTexturedMesh(result.mesh, in: current)
+                let newReport = ReconstructionReport(lines: ["Método: \(method.title)"] + result.report)
+                newReport.save(in: folder)
+                report = newReport
+            } catch is CancellationError {
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            try? FileManager.default.removeItem(at: textureFolder)
+            job = nil
+        }
+    }
+
     private func start(_ project: ScanProject, remote: Bool) {
         errorMessage = nil
         log.removeAll()
@@ -141,6 +233,7 @@ struct ProjectDetailView: View {
         try? FileManager.default.createDirectory(at: library.modelFolder(for: project), withIntermediateDirectories: true)
         // Modelo novo: a versão editada do anterior não vale mais
         MeshArchive.delete(in: library.modelFolder(for: project))
+        ReconstructionReport.delete(in: library.modelFolder(for: project))
         let request = ReconstructionRequest(mode: project.mode,
                                             quality: remote ? .full : .reduced,
                                             highFeatureSensitivity: highSensitivity)

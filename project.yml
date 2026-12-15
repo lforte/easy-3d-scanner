@@ -37,6 +37,11 @@ targets:
         INFOPLIST_FILE: iOS/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+      configs:
+        Debug:
+          # A reconstrução local (pontos de interesse, ICP, TSDF, textura) faz centenas de milhões de
+          # operações por foto; sem otimização (-Onone) fica ~250× mais lenta. O app continua com DEBUG ativo.
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
 
   # App macOS "Studio": recebe as fotos do iPhone e faz a reconstrução pesada
   Easy3DScannerMac:
@@ -66,6 +71,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.tests
         GENERATE_INFOPLIST_FILE: YES
+        # Os testes da reconstrução local fazem milhões de operações: sem otimização levariam minutos.
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
 
 schemes:
   Easy3DScanner:
