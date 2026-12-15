@@ -96,7 +96,7 @@ em Swift:
 
 ## Resultados medidos
 
-Mac mini M4 (16 GB) e iPhone 17. As duas capturas são da mesma pessoa, em dias diferentes.
+Mac mini M4 (16 GB) e iPhone 17. As duas capturas são da mesma pessoa, no mesmo dia.
 
 | | 96 fotos | 186 fotos |
 |---|---|---|
