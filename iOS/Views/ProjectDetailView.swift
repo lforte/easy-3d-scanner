@@ -116,6 +116,11 @@ struct ProjectDetailView: View {
                 }
             } else {
                 if hasDepthPhotos {
+                    Section {
+                        Toggle("Só a cabeça (ignora o tronco)", isOn: $headOnly)
+                    } footer: {
+                        Text("Vale para o iPhone e para o Mac. Desligue para escanear um objeto ou o busto inteiro.")
+                    }
                     depthSection(project)
                 }
                 Section(hasDepthPhotos ? "No Mac (qualidade máxima)" : "Gerar modelo 3D") {
@@ -173,7 +178,6 @@ struct ProjectDetailView: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
-            Toggle("Só a cabeça (ignora o tronco)", isOn: $headOnly)
             Button {
                 startDepthReconstruction(project)
             } label: {
@@ -236,7 +240,8 @@ struct ProjectDetailView: View {
         ReconstructionReport.delete(in: library.modelFolder(for: project))
         let request = ReconstructionRequest(mode: project.mode,
                                             quality: remote ? .full : .reduced,
-                                            highFeatureSensitivity: highSensitivity)
+                                            highFeatureSensitivity: highSensitivity,
+                                            headOnly: hasDepthPhotos ? headOnly : nil)
         let stream = remote
             ? macLink.reconstructRemotely(projectID: project.id, name: project.name, createdAt: project.createdAt,
                                           imagesFolder: images, outputURL: output, request: request)

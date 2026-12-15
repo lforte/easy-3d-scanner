@@ -11,6 +11,8 @@ struct StudioView: View {
     @State private var localMode: ScanMode = .photogrammetry
     @State private var localQuality: ReconstructionQuality = .full
     @State private var highSensitivity = false
+    /// TrueDepth: usa só a cabeça de cada foto (ver `HeadMask`).
+    @State private var headOnly = true
     /// Trabalho escolhido na lista enquanto há alterações não salvas (aguarda a resposta).
     @State private var pendingSelection: StudioJob.ID?
     @State private var askSave = false
@@ -72,7 +74,8 @@ struct StudioView: View {
         }
         .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result {
-                server.processLocalFolder(url, mode: localMode, quality: localQuality, highSensitivity: highSensitivity)
+                server.processLocalFolder(url, mode: localMode, quality: localQuality, highSensitivity: highSensitivity,
+                                          headOnly: headOnly)
                 selection = server.jobs.first?.id
             }
         }
@@ -91,6 +94,9 @@ struct StudioView: View {
                 }
                 Picker("Qualidade", selection: $localQuality) {
                     ForEach(ReconstructionQuality.allCases) { Text($0.title).tag($0) }
+                }
+                if localMode == .trueDepth {
+                    Toggle("Só a cabeça (ignora o tronco)", isOn: $headOnly)
                 }
                 Toggle("Objeto liso / pouca textura", isOn: $highSensitivity)
                 Button("Escolher pasta de fotos…") { showFolderPicker = true }

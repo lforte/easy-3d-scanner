@@ -448,8 +448,10 @@ final class StudioServer {
     // MARK: - Processamento
 
     /// Cria um trabalho local a partir de uma pasta de fotos escolhida no Mac.
-    func processLocalFolder(_ folder: URL, mode: ScanMode, quality: ReconstructionQuality, highSensitivity: Bool) {
-        let request = ReconstructionRequest(mode: mode, quality: quality, highFeatureSensitivity: highSensitivity)
+    func processLocalFolder(_ folder: URL, mode: ScanMode, quality: ReconstructionQuality, highSensitivity: Bool,
+                            headOnly: Bool) {
+        let request = ReconstructionRequest(mode: mode, quality: quality, highFeatureSensitivity: highSensitivity,
+                                            headOnly: mode == .trueDepth ? headOnly : nil)
         let job = makeJob(name: folder.lastPathComponent, source: "Este Mac", request: request)
         let accessing = folder.startAccessingSecurityScopedResource()
         for url in PhotogrammetryEngine.imageURLs(in: folder) + CaptureSidecars.all(in: folder) {

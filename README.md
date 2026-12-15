@@ -42,7 +42,7 @@ As mesmas fotos podem ser processadas de três jeitos. Você captura uma vez e p
 |---|---|---|---|
 | iPhone | **ORB + RANSAC + TSDF** | Compara todas as fotos entre si pelos detalhes da imagem e ajusta tudo pela reprojeção | 14 s |
 | iPhone | **ORB + ICP + Grafo de poses + TSDF** | Alinha as fotos vizinhas também pela forma, fecha a volta e otimiza o conjunto | 41 s |
-| Mac | **Fotogrametria + profundidade** | Object Capture da Apple, com a profundidade TrueDepth e a gravidade de cada foto | 131 s |
+| Mac | **Fotogrametria + profundidade** | Object Capture da Apple, com a profundidade TrueDepth e uma máscara que isola a cabeça em cada foto | 158 s |
 
 *Medido num iPhone 17 e num Mac mini M4.*
 
@@ -52,6 +52,11 @@ As mesmas fotos podem ser processadas de três jeitos. Você captura uma vez e p
 - Nos dois, a profundidade é fundida num volume **TSDF**, a malha sai por *Surface Nets* e cada parte recebe a
   textura da melhor foto, com emendas niveladas. O modelo sai no tamanho real.
 - O Mac continua sendo a referência de qualidade, com mais detalhes finos e a malha mais fechada.
+- A opção **Só a cabeça** vale para o iPhone e para o Mac. O tronco se mexe em relação à cabeça entre as fotos, e
+  os dois juntos podem deformar o nariz e a nuca. Desligue para escanear um objeto ou o busto inteiro.
+- No Mac, a máscara sai da profundidade de cada foto (`HeadMask`): os 26 cm de cima da pessoa. Se menos de 90% das
+  fotos se alinharem (nas de costas só aparece cabelo), ele tenta de novo com 40 cm, até os ombros, e fica com o
+  recorte que alinhar mais fotos. Essa segunda tentativa custa cerca de 35 s.
 - Ao terminar, o iPhone mostra um relatório com o tempo de cada etapa.
 
 A malha do ARKit (*Rosto instantâneo*) tem só cerca de 1.220 vértices e cobre apenas o rosto, mas fica pronta na hora.
@@ -106,7 +111,7 @@ arquivos (OBJ, FBX/3DS com textura) são entregues também em `.zip`.
 Shared/            Código comum ao iOS e macOS
   Model/           ScanMesh (malha neutra), ScanMode, MeshLoader (ModelIO), PLYReader
   Export/          OBJ, FBX, 3DS, STL, 3MF, PLY
-  Reconstruction/  PhotogrammetryEngine, ObjectMasker (IA de recorte)
+  Reconstruction/  PhotogrammetryEngine, ObjectMasker (IA de recorte), HeadMask (só a cabeça)
     DepthFusion/   Reconstrução TrueDepth no iPhone: ORB, RANSAC, ICP, grafo de poses, TSDF (Metal), textura
   Marker/          Tapete Easy3D: desenho/PDF, pose por foto, máscara, cobertura, alinhamento
   Network/         ScanLink: protocolo iPhone ⇄ Mac

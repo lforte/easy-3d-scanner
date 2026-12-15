@@ -18,7 +18,7 @@ nonisolated enum CaptureFrameIO {
         return depthData(from: source)
     }
 
-    private static func depthData(from source: CGImageSource) -> AVDepthData? {
+    static func depthData(from source: CGImageSource) -> AVDepthData? {
         for type in [kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity] {
             if let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, type) as? [AnyHashable: Any],
                let depth = try? AVDepthData(fromDictionaryRepresentation: info) {

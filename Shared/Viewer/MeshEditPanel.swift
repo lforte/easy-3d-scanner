@@ -12,8 +12,8 @@ struct MeshEditPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             let mesh = editor.mesh
             let s = mesh.size * 100
-            Text(String(format: "%.1f × %.1f × %.1f cm  •  %d faces  •  %d partes",
-                        s.x, s.y, s.z, mesh.triangles.count, editor.partCount))
+            Text(String(format: "%.1f × %.1f × %.1f cm  •  %d faces  •  %d %@",
+                        s.x, s.y, s.z, mesh.triangles.count, editor.partCount, editor.partCount == 1 ? "parte" : "partes"))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
 

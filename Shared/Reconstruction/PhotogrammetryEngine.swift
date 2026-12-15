@@ -53,6 +53,11 @@ nonisolated struct ReconstructionRequest: Codable, Sendable, Equatable {
     var quality: ReconstructionQuality = .reduced
     /// Aumenta a sensibilidade a detalhes (objetos lisos / pouca textura).
     var highFeatureSensitivity = false
+    /// TrueDepth no Mac: usa só a cabeça de cada foto (ver `HeadMask`). Opcional porque os pedidos de
+    /// versões antigas do app e os trabalhos já gravados no Mac não trazem este campo.
+    var headOnly: Bool?
+    /// A máscara da cabeça vale para este pedido?
+    var usesHeadMask: Bool { mode == .trueDepth && headOnly == true }
     /// Gera máscaras com IA (Vision) para isolar o objeto do fundo. Obrigatório no turntable.
     var useAIMasking: Bool { mode == .turntable }
 }
@@ -62,6 +67,13 @@ nonisolated enum ReconstructionEvent: Sendable {
     case progress(fraction: Double, stage: String?, remaining: TimeInterval?)
     case message(String)
     case completed(URL)
+}
+
+nonisolated enum PhotogrammetryError: LocalizedError {
+    case headNotAligned
+    var errorDescription: String? {
+        "As fotos não se alinharam usando só a cabeça. Desligue \"Só a cabeça\" ou tire mais fotos, girando devagar."
+    }
 }
 
 /// Encapsula o `PhotogrammetrySession` (motor de fotogrametria da Apple, que usa
@@ -145,7 +157,12 @@ nonisolated enum PhotogrammetryEngine {
                     let usesGravity = gravity.filter { $0 != nil }.count >= 5
 
                     let session: PhotogrammetrySession
-                    if usesGravity {
+                    // Parte da barra de progresso já usada pelo alinhamento antecipado da cabeça
+                    var progressStart = 0.0
+                    if request.usesHeadMask, images.contains(where: { CaptureFrameIO.depthData(from: $0) != nil }) {
+                        session = try await alignedHeadSession(images: images, config: config, continuation: continuation)
+                        progressStart = headAlignmentShare
+                    } else if usesGravity {
                         // Amostras numeradas (para casar com as poses), com a profundidade embutida no HEIC
                         session = try PhotogrammetrySession(input: plainSamples(images: images, mask: request.useAIMasking),
                                                             configuration: config)
@@ -160,7 +177,7 @@ nonisolated enum PhotogrammetryEngine {
                     try? FileManager.default.removeItem(at: outputURL)
                     try? FileManager.default.removeItem(at: MatAlignment.url(forModel: outputURL))
                     var requests: [PhotogrammetrySession.Request] = [.modelFile(url: outputURL, detail: request.quality.detail)]
-                    if usesMat || usesGravity { requests.append(.poses) }
+                    if usesMat || usesGravity || progressStart > 0 { requests.append(.poses) }
                     try session.process(requests: requests)
                     // O modelo só é anunciado no fim, depois de o alinhamento (se houver) estar gravado.
                     var finishedModel: URL?
@@ -169,7 +186,7 @@ nonisolated enum PhotogrammetryEngine {
                         try Task.checkCancellation()
                         switch output {
                         case .requestProgress(_, let fraction):
-                            continuation.yield(.progress(fraction: fraction, stage: nil, remaining: nil))
+                            continuation.yield(.progress(fraction: progressStart + fraction * (1 - progressStart), stage: nil, remaining: nil))
                         case .requestProgressInfo(_, let info):
                             continuation.yield(.progress(fraction: -1, stage: info.processingStage.map(stageName),
                                                          remaining: info.estimatedRemainingTime))
@@ -179,7 +196,7 @@ nonisolated enum PhotogrammetryEngine {
                             if usesMat {
                                 saveAlignment(poses: poses, frames: frames, model: outputURL, continuation: continuation)
                             } else {
-                                saveUpright(poses: poses, gravity: gravity, model: outputURL, continuation: continuation)
+                                saveUpright(poses: poses, gravity: gravity, images: images, model: outputURL, continuation: continuation)
                             }
                         case .requestError(_, let error):
                             throw error
@@ -236,15 +253,76 @@ nonisolated enum PhotogrammetryEngine {
         }
     }
 
+    // MARK: - Só a cabeça (TrueDepth)
+
+    /// Parte da barra de progresso reservada ao alinhamento antecipado da cabeça.
+    private static let headAlignmentShare = 0.3
+    /// Com esta fração das fotos alinhada, o primeiro recorte já serve.
+    private static let enoughAligned = 0.9
+
+    /// Sessão com a máscara da cabeça e as fotos já alinhadas (a malha aproveita o alinhamento).
+    ///
+    /// Só a cabeça é o melhor recorte, porque o tronco se mexe em relação a ela. Mas as fotos de costas
+    /// mostram quase só cabelo e podem não se ligar às outras: a nuca fica sem foto boa e sai manchada.
+    /// Nesse caso, tenta de novo com o pescoço e os ombros, que dão pontos de apoio, e fica com o recorte
+    /// que alinhar mais fotos.
+    private static func alignedHeadSession(images: [URL], config: PhotogrammetrySession.Configuration,
+                                           continuation: AsyncThrowingStream<ReconstructionEvent, Error>.Continuation)
+    async throws -> PhotogrammetrySession {
+        continuation.yield(.message("Isolando a cabeça pela profundidade de cada foto…"))
+        func attempt(_ height: Float) async throws -> (session: PhotogrammetrySession, aligned: Int) {
+            let session = try PhotogrammetrySession(input: plainSamples(images: images, headHeight: height), configuration: config)
+            return (session, try await alignedCount(session, continuation: continuation))
+        }
+        let head = try await attempt(HeadMask.headHeight)
+        if Double(head.aligned) >= Double(images.count) * enoughAligned {
+            continuation.yield(.message("\(head.aligned) de \(images.count) fotos alinhadas só com a cabeça."))
+            return head.session
+        }
+        continuation.yield(.message("Só \(head.aligned) de \(images.count) fotos alinharam com a cabeça. Tentando com o pescoço e os ombros…"))
+        let bust = try await attempt(HeadMask.bustHeight)
+        let best = bust.aligned > head.aligned ? bust : head
+        guard best.aligned > 0 else { throw PhotogrammetryError.headNotAligned }
+        continuation.yield(.message(bust.aligned > head.aligned
+            ? "\(bust.aligned) de \(images.count) fotos alinhadas com a cabeça e os ombros."
+            : "Os ombros não ajudaram; usando só a cabeça."))
+        return best.session
+    }
+
+    /// Alinha as fotos da sessão e devolve quantas ganharam posição (0 se o alinhamento falhar).
+    private static func alignedCount(_ session: PhotogrammetrySession,
+                                     continuation: AsyncThrowingStream<ReconstructionEvent, Error>.Continuation) async throws -> Int {
+        try session.process(requests: [.poses])
+        var count = 0
+        for try await output in session.outputs {
+            try Task.checkCancellation()
+            switch output {
+            case .requestProgress(_, let fraction):
+                continuation.yield(.progress(fraction: fraction * headAlignmentShare, stage: stageName(.imageAlignment), remaining: nil))
+            case .requestComplete(_, .poses(let poses)): count = poses.posesBySample.count
+            case .processingCancelled: throw CancellationError()
+            case .processingComplete: return count
+            default: break // um erro de alinhamento vale como nenhuma foto alinhada
+            }
+        }
+        return count
+    }
+
     /// Amostras sem tapete, numeradas pelo índice da foto. A imagem fica na orientação do sensor para
     /// coincidir com o mapa de profundidade (TrueDepth/LiDAR), que é anexado quando existe.
-    private static func plainSamples(images: [URL], mask: Bool) -> some Sequence<PhotogrammetrySample> {
+    /// Com `headHeight`, só os metros de cima da pessoa entram (ver `HeadMask`).
+    private static func plainSamples(images: [URL], mask: Bool = false, headHeight: Float? = nil) -> some Sequence<PhotogrammetrySample> {
         let context = CIContext()
         return images.indices.lazy.compactMap { index -> PhotogrammetrySample? in
             guard let buffer = ObjectMasker.pixelBuffer(from: images[index], context: context, applyOrientation: false) else { return nil }
             var sample = PhotogrammetrySample(id: index, image: buffer)
             sample.depthDataMap = depthMap(from: images[index])
-            if mask { sample.objectMask = ObjectMasker.mask(for: buffer) }
+            if let headHeight {
+                sample.objectMask = HeadMask.pixelBuffer(forImage: images[index], width: CVPixelBufferGetWidth(buffer),
+                                                         height: CVPixelBufferGetHeight(buffer), keeping: headHeight)
+            } else if mask {
+                sample.objectMask = ObjectMasker.mask(for: buffer)
+            }
             return sample
         }
     }
@@ -262,7 +340,7 @@ nonisolated enum PhotogrammetryEngine {
     }
 
     /// Usa a gravidade de cada foto para deixar o modelo em pé (Y para cima) e grava a correção.
-    private static func saveUpright(poses: PhotogrammetrySession.Poses, gravity: [SIMD3<Float>?], model: URL,
+    private static func saveUpright(poses: PhotogrammetrySession.Poses, gravity: [SIMD3<Float>?], images: [URL], model: URL,
                                     continuation: AsyncThrowingStream<ReconstructionEvent, Error>.Continuation) {
         var rotations: [simd_quatf] = []
         var translations: [SIMD3<Float>] = []
@@ -273,18 +351,43 @@ nonisolated enum PhotogrammetryEngine {
             translations.append(pose.translation)
             vectors.append(g)
         }
-        guard let result = UprightEstimator.estimate(rotations: rotations, translations: translations, gravity: vectors) else {
-            continuation.yield(.message("Não foi possível descobrir o lado de cima pelo acelerômetro; ajuste a orientação no visualizador."))
+        let alignment: MatAlignment
+        let message: String
+        if let result = UprightEstimator.estimate(rotations: rotations, translations: translations, gravity: vectors) {
+            alignment = MatAlignment(matrix: simd_float4x4(result.rotation).flat, scale: 1, rmsError: result.spread,
+                                     cameraCount: result.cameraCount, removesFloor: false)
+            message = "Modelo colocado em pé pela gravidade medida em \(result.cameraCount) fotos."
+        } else if let rotation = uprightFromPhotos(poses: poses, images: images) {
+            alignment = MatAlignment(matrix: simd_float4x4(rotation).flat, scale: 1, rmsError: 0,
+                                     cameraCount: poses.posesBySample.count, removesFloor: false)
+            message = "Modelo colocado em pé pela orientação das fotos."
+        } else {
+            continuation.yield(.message("Não foi possível descobrir o lado de cima; ajuste a orientação no visualizador."))
             return
         }
-        let alignment = MatAlignment(matrix: simd_float4x4(result.rotation).flat, scale: 1, rmsError: result.spread,
-                                     cameraCount: result.cameraCount, removesFloor: false)
         do {
             try alignment.save(forModel: model)
-            continuation.yield(.message("Modelo colocado em pé pela gravidade medida em \(result.cameraCount) fotos."))
+            continuation.yield(.message(message))
         } catch {
             continuation.yield(.message("Falha ao gravar a orientação: \(error.localizedDescription)"))
         }
+    }
+
+    /// Plano B da gravidade: a média do "para cima" das fotos. Serve quando quem se mexe é a pessoa (baixa e
+    /// levanta a cabeça) e a gravidade deixa de apontar sempre para o mesmo lado do modelo.
+    private static func uprightFromPhotos(poses: PhotogrammetrySession.Poses, images: [URL]) -> simd_quatf? {
+        var sum = SIMD3<Float>.zero
+        for (id, pose) in poses.posesBySample where images.indices.contains(id) {
+            let source = CGImageSourceCreateWithURL(images[id] as CFURL, nil)
+            let properties = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
+            let up = ExifOrientation.imageUp((properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1)
+            // A câmera da fotogrametria tem o Y para cima; `imageUp` usa o Y da imagem, para baixo
+            sum += pose.rotation.act(SIMD3(up.x, -up.y, 0))
+        }
+        let mean = sum / Float(max(1, poses.posesBySample.count))
+        // Direções espalhadas (celular girado de vários jeitos): melhor não mexer
+        guard simd_length(mean) > 0.7 else { return nil }
+        return simd_quatf(from: simd_normalize(mean), to: SIMD3(0, 1, 0))
     }
 
     /// Compara as posições de câmera da fotogrametria com as medidas pelo tapete e grava o alinhamento.

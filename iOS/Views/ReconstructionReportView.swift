@@ -34,7 +34,8 @@ struct ReconstructionReportView: View {
 
     var body: some View {
         NavigationStack {
-            List(report.lines.indices, id: \.self) { i in
+            // A linha vazia que separa os tempos dos números só faz sentido no texto compartilhado
+            List(report.lines.indices.filter { !report.lines[$0].isEmpty }, id: \.self) { i in
                 Text(report.lines[i]).font(report.lines[i].hasPrefix("Total") ? .headline : .footnote)
             }
             .navigationTitle("Relatório")

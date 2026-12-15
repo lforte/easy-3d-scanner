@@ -59,6 +59,11 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+      configs:
+        Debug:
+          # As máscaras (tapete, IA e cabeça) percorrem todos os pixels de cada foto: sem otimização, a da
+          # cabeça leva 1,3 s por foto em vez de 0,05 s.
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
 
   # Testes do núcleo compartilhado (exportadores, malha, ZIP) – rodam no Mac
   Easy3DScannerCoreTests:
