@@ -1,0 +1,232 @@
+# Gera os pacotes .dmg dos apps de iOS e macOS a partir do project.yml e publica a versão no GitHub.
+#
+# Para publicar uma versão: ajuste MARKETING_VERSION no project.yml, faça o commit e envie a tag igual a ela:
+#   git tag v0.1.0 && git push origin v0.1.0
+# Versões 0.x saem como pré-release. Em pull requests e na execução manual, só gera os pacotes, sem publicar.
+#
+# Segredos opcionais (Settings > Secrets and variables > Actions), usados só nas tags, para assinar e
+# notarizar o app do Mac. Sem eles, o app sai com assinatura local (ad hoc) e o macOS pede confirmação ao abrir.
+#   MACOS_CERTIFICADO_P12     certificado "Developer ID Application" (.p12) em base64
+#   MACOS_CERTIFICADO_SENHA   senha do .p12
+#   NOTARIZACAO_APPLE_ID      Apple ID da conta de desenvolvedor
+#   NOTARIZACAO_SENHA         senha específica de app, criada em account.apple.com
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - project.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  empacotar:
+    name: Gerar os .dmg
+    runs-on: xcode-27
+    timeout-minutes: 60
+    outputs:
+      versao: ${{ steps.projeto.outputs.versao }}
+      assinado: ${{ steps.certificado.outputs.assinado }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Gerar o projeto do Xcode
+        id: projeto
+        run: |
+          brew install --quiet xcodegen
+          xcodegen generate
+          xcodebuild -version
+
+          # A versão e o Team vêm do project.yml, pelo projeto gerado.
+          ajustes=$(xcodebuild -project Easy3DScanner.xcodeproj -target Easy3DScannerMac -configuration Release -showBuildSettings)
+          versao=$(awk '$1 == "MARKETING_VERSION" { print $3 }' <<< "$ajustes")
+          equipe=$(awk '$1 == "DEVELOPMENT_TEAM" { print $3 }' <<< "$ajustes")
+
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$versao" ]]; then
+            echo "::error::A tag $GITHUB_REF_NAME não corresponde à versão $versao do project.yml."
+            exit 1
+          fi
+          echo "versao=$versao" >> "$GITHUB_OUTPUT"
+          echo "equipe=$equipe" >> "$GITHUB_OUTPUT"
+          mkdir -p build/pacotes
+
+      - name: Importar o certificado Developer ID (opcional)
+        id: certificado
+        if: github.ref_type == 'tag'
+        env:
+          CERTIFICADO_P12: ${{ secrets.MACOS_CERTIFICADO_P12 }}
+          CERTIFICADO_SENHA: ${{ secrets.MACOS_CERTIFICADO_SENHA }}
+        run: |
+          if [[ -z "$CERTIFICADO_P12" ]]; then
+            echo "::notice::Sem MACOS_CERTIFICADO_P12: o app do Mac sai com assinatura ad hoc, sem notarização."
+            exit 0
+          fi
+          chaveiro="$RUNNER_TEMP/assinatura.keychain-db"
+          certificado="$RUNNER_TEMP/certificado.p12"
+          senha_chaveiro=$(uuidgen)
+          base64 --decode <<< "$CERTIFICADO_P12" > "$certificado"
+          security create-keychain -p "$senha_chaveiro" "$chaveiro"
+          security set-keychain-settings -lut 21600 "$chaveiro"
+          security unlock-keychain -p "$senha_chaveiro" "$chaveiro"
+          security import "$certificado" -k "$chaveiro" -P "$CERTIFICADO_SENHA" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$senha_chaveiro" "$chaveiro" > /dev/null
+          security list-keychains -d user -s "$chaveiro" login.keychain-db
+          rm "$certificado"
+          echo "assinado=true" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar o app do macOS
+        env:
+          ASSINADO: ${{ steps.certificado.outputs.assinado }}
+          EQUIPE: ${{ steps.projeto.outputs.equipe }}
+        run: |
+          if [[ "$ASSINADO" == true ]]; then
+            assinatura=("CODE_SIGN_IDENTITY=Developer ID Application" "DEVELOPMENT_TEAM=$EQUIPE" OTHER_CODE_SIGN_FLAGS=--timestamp)
+          else
+            assinatura=(CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+          fi
+          # Só Apple Silicon: a leitura de malhas usa Float16, que não existe no macOS para Intel.
+          # Sem os entitlements básicos, o app não leva o get-task-allow, que impede a notarização.
+          xcodebuild build -quiet \
+            -project Easy3DScanner.xcodeproj -scheme Easy3DScannerMac -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
+            ARCHS=arm64 CODE_SIGN_STYLE=Manual CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO "${assinatura[@]}"
+          codesign --verify --strict --verbose=2 "build/DerivedData/Build/Products/Release/Easy 3D Scanner Studio.app"
+
+      - name: Conferir se o app do macOS abre
+        run: |
+          "build/DerivedData/Build/Products/Release/Easy 3D Scanner Studio.app/Contents/MacOS/Easy 3D Scanner Studio" &
+          app=$!
+          sleep 15
+          # O kill falha, e interrompe a publicação, se o app já tiver fechado sozinho.
+          kill "$app"
+
+      - name: Compilar o app do iOS
+        run: |
+          # Sem assinatura: quem instala assina com a própria conta Apple.
+          xcodebuild build -quiet \
+            -project Easy3DScanner.xcodeproj -scheme Easy3DScanner -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Montar os .dmg
+        env:
+          VERSAO: ${{ steps.projeto.outputs.versao }}
+        run: |
+          produtos=build/DerivedData/Build/Products
+
+          # O hdiutil às vezes falha com "Resource busy" nos runners; tenta de novo antes de desistir.
+          criar_dmg() {
+            local tentativa
+            for tentativa in 1 2 3; do
+              hdiutil create -volname "$1" -srcfolder "$2" -fs HFS+ -format UDZO -ov "$3" && return 0
+              sleep 5
+            done
+            return 1
+          }
+
+          # macOS: app e atalho para Aplicativos
+          mkdir -p build/mac
+          ditto "$produtos/Release/Easy 3D Scanner Studio.app" "build/mac/Easy 3D Scanner Studio.app"
+          ln -s /Applications build/mac/Aplicativos
+          criar_dmg "Easy 3D Scanner Studio $VERSAO" build/mac "build/pacotes/Easy-3D-Scanner-Studio-macOS-$VERSAO.dmg"
+
+          # iOS: o iPhone não abre .dmg, então a imagem leva o .ipa e as instruções
+          mkdir -p build/ipa/Payload build/ios
+          ditto "$produtos/Release-iphoneos/Easy 3D Scanner.app" "build/ipa/Payload/Easy 3D Scanner.app"
+          ditto -c -k --norsrc --keepParent build/ipa/Payload "build/ios/Easy-3D-Scanner-$VERSAO.ipa"
+          cat > build/ios/LEIA-ME.txt <<EOF
+          Easy 3D Scanner $VERSAO para iPhone e iPad (iOS 18 ou mais recente)
+
+          O iPhone não abre arquivos .dmg. Abra esta imagem no computador e instale o
+          arquivo .ipa no aparelho.
+
+          O .ipa não está assinado. Para instalar, use uma ferramenta que assine com a sua
+          conta Apple, como o Sideloadly ou o AltStore. Com uma conta gratuita, o app
+          funciona por 7 dias e depois precisa ser instalado de novo.
+
+          Outra opção é compilar pelo Xcode: https://github.com/$GITHUB_REPOSITORY
+          EOF
+          criar_dmg "Easy 3D Scanner iOS $VERSAO" build/ios "build/pacotes/Easy-3D-Scanner-iOS-$VERSAO.dmg"
+
+      - name: Assinar e notarizar o .dmg do macOS
+        if: steps.certificado.outputs.assinado == 'true'
+        env:
+          APPLE_ID: ${{ secrets.NOTARIZACAO_APPLE_ID }}
+          APPLE_SENHA: ${{ secrets.NOTARIZACAO_SENHA }}
+          EQUIPE: ${{ steps.projeto.outputs.equipe }}
+          VERSAO: ${{ steps.projeto.outputs.versao }}
+        run: |
+          dmg="build/pacotes/Easy-3D-Scanner-Studio-macOS-$VERSAO.dmg"
+          codesign --sign "Developer ID Application" --timestamp "$dmg"
+          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_SENHA" --team-id "$EQUIPE" --wait
+          # O stapler falha se a Apple recusou o pacote, e a versão não é publicada.
+          xcrun stapler staple "$dmg"
+
+      - name: Conferir os .dmg
+        run: |
+          for dmg in build/pacotes/*.dmg; do
+            hdiutil verify -quiet "$dmg"
+            shasum -a 256 "$dmg"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pacotes
+          path: build/pacotes/*.dmg
+          if-no-files-found: error
+
+  publicar:
+    name: Publicar a versão
+    needs: empacotar
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pacotes
+          path: pacotes
+
+      - name: Criar a versão no GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSAO: ${{ needs.empacotar.outputs.versao }}
+          ASSINADO: ${{ needs.empacotar.outputs.assinado }}
+        run: |
+          cat > notas.md <<EOF
+          ## Instalação
+
+          ### Mac: \`Easy-3D-Scanner-Studio-macOS-$VERSAO.dmg\`
+          Requer macOS 15 ou mais recente e um Mac com Apple Silicon. Abra o arquivo e arraste o app para Aplicativos.
+          EOF
+          if [[ "$ASSINADO" != true ]]; then
+            cat >> notas.md <<EOF
+
+          O app ainda não é notarizado pela Apple, então o macOS bloqueia a primeira abertura. Para liberar, tente abrir o app uma vez e depois vá em **Ajustes do Sistema > Privacidade e Segurança > Abrir Mesmo Assim**.
+          EOF
+          fi
+          cat >> notas.md <<EOF
+
+          ### iPhone e iPad: \`Easy-3D-Scanner-iOS-$VERSAO.dmg\`
+          Requer iOS 18 ou mais recente. O iPhone não abre \`.dmg\`: abra o arquivo no computador e instale o \`.ipa\` que está dentro dele. O \`.ipa\` não está assinado, então use uma ferramenta que assine com a sua conta Apple, como o Sideloadly ou o AltStore, ou compile pelo Xcode.
+
+          EOF
+
+          opcoes=()
+          [[ "$VERSAO" == 0.* ]] && opcoes+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" pacotes/*.dmg --verify-tag --title "Easy 3D Scanner $VERSAO" \
+            --notes-file notas.md --generate-notes "${opcoes[@]}"
