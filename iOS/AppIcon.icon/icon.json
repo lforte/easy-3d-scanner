@@ -1,0 +1,88 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.70588,0.93333,1.00000,1.00000",
+          "srgb:0.36078,0.76471,0.98431,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": "system-dark"
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "name": "varredura",
+          "image-name": "varredura.svg"
+        },
+        {
+          "glass": false,
+          "name": "pato",
+          "image-name": "pato.svg"
+        },
+        {
+          "glass": false,
+          "name": "pontos",
+          "image-name-specializations": [
+            {
+              "value": "pontos.svg"
+            },
+            {
+              "appearance": "dark",
+              "value": "pontos-escuro.svg"
+            },
+            {
+              "appearance": "tinted",
+              "value": "pontos-escuro.svg"
+            }
+          ]
+        },
+        {
+          "glass": false,
+          "name": "tapete",
+          "image-name-specializations": [
+            {
+              "value": "tapete.svg"
+            },
+            {
+              "appearance": "dark",
+              "value": "tapete-escuro.svg"
+            },
+            {
+              "appearance": "tinted",
+              "value": "tapete-escuro.svg"
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

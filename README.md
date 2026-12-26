@@ -1,5 +1,12 @@
 # Easy 3D Scanner
 
+<table>
+  <tr>
+    <td align="center"><img src="docs/icones/iphone.png" width="128" alt="Ícone do app de iPhone e iPad: patinho metade nuvem de pontos, metade pronto, sobre o tapete"><br><b>iPhone e iPad</b></td>
+    <td align="center"><img src="docs/icones/mac.png" width="128" alt="Ícone do app de Mac: patinho metade malha vazada, metade malha com textura, sobre o tapete"><br><b>Mac (Studio)</b></td>
+  </tr>
+</table>
+
 Escaneamento 3D gratuito e de código aberto para iPhone e iPad, com um app companheiro para Mac
 (**Easy 3D Scanner Studio**) que faz a reconstrução em qualidade máxima.
 
@@ -118,7 +125,9 @@ Shared/            Código comum ao iOS e macOS
   Viewer/          Cena SceneKit (cores por vértice, textura, nuvem de pontos)
   Util/            BinaryWriter, ZipWriter (DEFLATE + CRC32)
 iOS/               App do iPhone/iPad (captura, biblioteca, visualizador, exportação)
+  AppIcon.icon     Ícone em camadas (Icon Composer)
 macOS/             Easy 3D Scanner Studio (servidor e processamento)
+  AppIcon.icon     Ícone em camadas (Icon Composer)
 Tests/             Testes dos exportadores, do tapete e da reconstrução (rodam no Mac)
 ```
 
@@ -133,6 +142,9 @@ open Easy3DScanner.xcodeproj
 
 - Defina seu *Team* em Signing & Capabilities e, se quiser, troque os bundle IDs em `project.yml`.
 - A captura exige um **aparelho físico** (o simulador não tem câmera, LiDAR nem TrueDepth).
+- O app do Mac é só para **Apple Silicon**: a leitura de malhas usa `Float16`, que não existe no macOS para Intel.
+- Os ícones são arquivos `AppIcon.icon`, que abrem no **Icon Composer** (vem com o Xcode). O sistema gera deles as
+  aparências clara, escura, tingida e transparente. Se o ícone não aparecer no app, atualize o XcodeGen (testado com o 2.46).
 - iOS 18+ / macOS 15+. A reconstrução no iPhone só fica disponível quando `PhotogrammetrySession.isSupported`
   é verdadeiro (pela documentação da Apple, aparelhos com LiDAR e chip A14 ou mais novo). Nos demais, o
   app oferece o processamento no Mac (Apple Silicon). As fotos TrueDepth são processadas em qualquer aparelho
@@ -146,7 +158,7 @@ xcodebuild test -project Easy3DScanner.xcodeproj -scheme Easy3DScannerMac -desti
 
 ## Próximos passos
 
-- Ícone do app, onboarding com animações e capturas de tela para a App Store
+- Onboarding com animações e capturas de tela para a App Store
 - Validar o Tapete Easy3D em aparelhos reais (detecção, máscara, escala) e ajustar os limites
 - Gravidade em cada foto (`PhotogrammetrySample.gravity`) também nas capturas sem tapete
 - Gravação contínua de profundidade TrueDepth (vídeo), para ter mais quadros e alinhamento mais estável
