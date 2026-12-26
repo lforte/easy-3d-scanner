@@ -53,6 +53,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.mac
+        # Só Apple Silicon: a leitura de malhas usa Float16, que não existe no macOS para Intel.
+        # Sem isto, o Release tenta compilar também para x86_64 e falha.
+        ARCHS: arm64
         PRODUCT_NAME: Easy 3D Scanner Studio
         INFOPLIST_FILE: macOS/Info.plist
         CODE_SIGN_ENTITLEMENTS: macOS/Easy3DScannerMac.entitlements
@@ -75,6 +78,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.easy3dscanner.tests
+        ARCHS: arm64  # Mesmo motivo do app do Mac (Float16)
         GENERATE_INFOPLIST_FILE: YES
         # Os testes da reconstrução local fazem milhões de operações: sem otimização levariam minutos.
         SWIFT_OPTIMIZATION_LEVEL: "-O"
