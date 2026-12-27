@@ -102,7 +102,13 @@ struct ModelScreen: View {
                 // Versão editada salva, se houver; senão o original já alinhado (tapete ou gravidade)
                 try ScanMesh.loadForEditing(model: url, folder: folder)
             }.value
-            editor = MeshEditor(mesh: loaded.mesh, saveFolder: folder, isEdited: loaded.isEdited)
+            let new = MeshEditor(mesh: loaded.mesh, saveFolder: folder, isEdited: loaded.isEdited)
+            // Um modelo editado pode ter tido a escala mudada à mão: não afirma de onde ela veio
+            if !loaded.isEdited {
+                new.scaleNote = ScaleSource.note(model: url, mode: project.mode,
+                                                 images: PhotogrammetryEngine.imageURLs(in: library.imagesFolder(for: project)))
+            }
+            editor = new
         } catch {
             errorMessage = error.localizedDescription
         }

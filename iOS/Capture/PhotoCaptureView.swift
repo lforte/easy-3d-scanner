@@ -41,10 +41,15 @@ struct PhotoCaptureView: View {
 
     @State private var camera = CameraCaptureController()
     @State private var showInstructions = true
+    @State private var showCamera = false
+    /// Camada da câmera: converte entre a tela e a imagem do sensor.
+    @State private var preview = CameraPreview.Proxy()
 
     var body: some View {
         ZStack {
-            CameraPreview(session: camera.session, mirrored: style == .trueDepth)
+            CameraPreview(session: camera.session, mirrored: style == .trueDepth, proxy: preview)
+                .onTapGesture { p in if let point = preview.imagePoint(p) { camera.tap(point) } }
+                .overlay { SelectionOverlay(selector: camera.selector, toView: preview.viewPoint) }
                 .ignoresSafeArea()
 
             if style == .turntable {
@@ -52,6 +57,7 @@ struct PhotoCaptureView: View {
                 Circle()
                     .strokeBorder(.white.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
                     .frame(width: 260, height: 260)
+                    .allowsHitTesting(false)
             }
 
             VStack(spacing: 12) {
@@ -68,6 +74,9 @@ struct PhotoCaptureView: View {
                             .padding(8)
                             .background(.green.opacity(0.8), in: .capsule)
                     }
+                    Button("Ajustes da câmera", systemImage: "slider.horizontal.3") { showCamera.toggle() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.bordered)
                 }
                 if showInstructions {
                     Text(style.instructions)
@@ -76,7 +85,15 @@ struct PhotoCaptureView: View {
                         .background(.ultraThinMaterial, in: .rect(cornerRadius: 12))
                         .onTapGesture { showInstructions = false }
                 }
+                if style != .trueDepth { SelectionStatus(selector: camera.selector) }
+                if let text = camera.isStacking ? "Parado… empilhando o foco." : camera.notice {
+                    Text(text).font(.callout.bold()).padding(10).background(.ultraThinMaterial, in: .rect(cornerRadius: 12))
+                }
                 Spacer()
+                if showCamera {
+                    CameraTunerPanel(tuner: camera.tuner, lenses: camera.lenses,
+                                     lens: .init(get: { camera.lens }, set: camera.select))
+                }
                 progress
                 controls
             }
@@ -161,6 +178,17 @@ struct PhotoCaptureView: View {
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var mirrored = false
+    var proxy: Proxy?
+
+    /// Converte pontos entre a tela e a imagem do sensor (0 a 1).
+    final class Proxy {
+        fileprivate weak var layer: AVCaptureVideoPreviewLayer?
+        func imagePoint(_ p: CGPoint) -> CGPoint? {
+            guard let q = layer?.captureDevicePointConverted(fromLayerPoint: p), (0...1).contains(q.x), (0...1).contains(q.y) else { return nil }
+            return q
+        }
+        func viewPoint(_ p: CGPoint) -> CGPoint? { layer?.layerPointConverted(fromCaptureDevicePoint: p) }
+    }
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
@@ -172,6 +200,7 @@ struct CameraPreview: UIViewRepresentable {
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
         view.backgroundColor = .black
+        proxy?.layer = view.previewLayer
         return view
     }
 

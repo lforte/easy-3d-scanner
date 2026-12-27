@@ -17,7 +17,9 @@ struct LiDARScanView: View {
 
     var body: some View {
         ZStack {
-            LiDARARView(scanner: scanner).ignoresSafeArea()
+            LiDARARView(scanner: scanner)
+                .onTapGesture { scanner.select(at: $0) }
+                .ignoresSafeArea()
 
             VStack(spacing: 12) {
                 HStack {
@@ -36,6 +38,17 @@ struct LiDARScanView: View {
                     .font(.callout)
                     .padding()
                     .background(.ultraThinMaterial, in: .rect(cornerRadius: 12))
+                HStack(spacing: 8) {
+                    if scanner.target != nil {
+                        Label("Objeto selecionado", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        Button("Limpar") { scanner.clearSelection() }.buttonStyle(.bordered).controlSize(.mini)
+                    } else {
+                        Label("Toque no objeto para selecioná-lo", systemImage: "hand.tap")
+                    }
+                }
+                .font(.caption.bold())
+                .padding(8)
+                .background(.ultraThinMaterial, in: .capsule)
                 Spacer()
                 Toggle("Isolar objeto (remover piso, paredes e teto)", isOn: $isolateObject)
                     .padding(10)
@@ -82,13 +95,26 @@ nonisolated struct LiDARSnapshot: Sendable {
     let parts: [ScanMesh]
     let keyframes: [ColorKeyframe]
     let isolate: Bool
+    /// Ponto do objeto que o usuário tocou (mundo do ARKit).
+    var target: SIMD3<Float>?
+    /// Altura do apoio (mesa ou piso) embaixo do objeto tocado.
+    var supportHeight: Float?
     let name: String
 
     @concurrent
     func build() async throws -> ScanMesh {
         var mesh = ScanMesh.merged(parts, name: name)
         guard !mesh.triangles.isEmpty else { throw ExportError.emptyMesh }
-        if isolate { mesh = mesh.largestConnectedComponent() }
+        if let target {
+            // Corta o apoio antes: é ele que liga o objeto aos vizinhos
+            if let supportHeight, target.y > supportHeight + 0.02 {
+                let cut = mesh.removingGeometry(below: supportHeight + 0.01)
+                if !cut.triangles.isEmpty { mesh = cut }
+            }
+            mesh = mesh.component(near: target)
+        } else if isolate {
+            mesh = mesh.largestConnectedComponent()
+        }
         mesh.computeNormals()
         ColorProjector.colorize(&mesh, keyframes: keyframes)
         return mesh
@@ -100,8 +126,12 @@ nonisolated struct LiDARSnapshot: Sendable {
 final class LiDARScanner: NSObject, ARSessionDelegate {
     private(set) var anchorCount = 0
     private(set) var keyframeCount = 0
+    /// Ponto tocado no objeto (mundo do ARKit).
+    private(set) var target: SIMD3<Float>?
 
     @ObservationIgnored weak var arView: ARView?
+    @ObservationIgnored private var marker: AnchorEntity?
+    @ObservationIgnored private var supportHeight: Float?
     @ObservationIgnored private var keyframes: [ColorKeyframe] = []
     @ObservationIgnored private var lastKeyframeTime: TimeInterval = 0
     @ObservationIgnored private var lastKeyframePosition = SIMD3<Float>(repeating: .infinity)
@@ -112,6 +142,7 @@ final class LiDARScanner: NSObject, ARSessionDelegate {
         arView = view
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = .meshWithClassification
+        config.planeDetection = [.horizontal] // para achar a mesa ou o piso embaixo do objeto
         config.environmentTexturing = .none
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
@@ -121,6 +152,37 @@ final class LiDARScanner: NSObject, ARSessionDelegate {
     }
 
     func stop() { arView?.session.pause() }
+
+    /// Toque na tela: marca o objeto que deve ficar no modelo.
+    func select(at point: CGPoint) {
+        guard let view = arView, let ray = view.ray(through: point) else { return }
+        // Malha do LiDAR primeiro; onde ela ainda não existe, uma superfície estimada
+        let hit = view.scene.raycast(origin: ray.origin, direction: ray.direction, length: 6, query: .nearest, mask: .sceneUnderstanding).first?.position
+            ?? view.raycast(from: point, allowing: .estimatedPlane, alignment: .any).first?.worldTransform.columns.3.xyz
+        guard let hit else { return }
+        clearSelection()
+        target = hit
+        // Apoio: o plano horizontal mais alto que passa embaixo do ponto tocado
+        supportHeight = view.session.currentFrame?.anchors.compactMap { $0 as? ARPlaneAnchor }.compactMap { plane -> Float? in
+            let local = plane.transform.inverse * SIMD4(hit, 1)
+            let half = plane.planeExtent
+            let y = (plane.transform * SIMD4(plane.center, 1)).y
+            guard abs(local.x - plane.center.x) < half.width / 2 + 0.1, abs(local.z - plane.center.z) < half.height / 2 + 0.1,
+                  y < hit.y - 0.01 else { return nil }
+            return y
+        }.max()
+        let anchor = AnchorEntity(world: hit)
+        anchor.addChild(ModelEntity(mesh: .generateSphere(radius: 0.012), materials: [UnlitMaterial(color: .systemGreen)]))
+        view.scene.addAnchor(anchor)
+        marker = anchor
+    }
+
+    func clearSelection() {
+        marker?.removeFromParent()
+        marker = nil
+        target = nil
+        supportHeight = nil
+    }
 
     // MARK: ARSessionDelegate
 
@@ -147,7 +209,8 @@ final class LiDARScanner: NSObject, ARSessionDelegate {
         let anchors = arView?.session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
         let removed: Set<ARMeshClassification> = isolateObject ? [.floor, .wall, .ceiling, .window, .door] : []
         let parts = anchors.map { Self.mesh(from: $0, removing: removed) }
-        return LiDARSnapshot(parts: parts, keyframes: keyframes, isolate: isolateObject, name: "lidar")
+        return LiDARSnapshot(parts: parts, keyframes: keyframes, isolate: isolateObject, target: target,
+                             supportHeight: supportHeight, name: "lidar")
     }
 
     /// Converte um `ARMeshAnchor` em `ScanMesh` (coordenadas do mundo).
@@ -194,7 +257,7 @@ struct LiDARARView: UIViewRepresentable {
     func makeUIView(context: Context) -> ARView {
         let view = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
         view.debugOptions.insert(.showSceneUnderstanding)
-        view.environment.sceneUnderstanding.options = []
+        view.environment.sceneUnderstanding.options = [.collision] // deixa o toque acertar a malha
         view.renderOptions.insert(.disableMotionBlur)
         scanner.run(on: view)
         return view

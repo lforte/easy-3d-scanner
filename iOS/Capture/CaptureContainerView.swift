@@ -12,17 +12,20 @@ struct CaptureContainerView: View {
     @State private var trueDepthChoice: TrueDepthChoice?
     @State private var matChoice: MatChoice?
     @AppStorage("matSize") private var matSize: ScanMat.Size = .a4
+    @AppStorage("matDesign") private var matDesign: ScanMat.Design = .checker
     private let caps = DeviceCapabilities.current
 
     enum TrueDepthChoice { case face, head }
     enum MatChoice { case withMat, withoutMat }
+
+    private var mat: ScanMat { ScanMat(size: matSize, design: matDesign) }
 
     var body: some View {
         switch project.mode {
         case .photogrammetry:
             switch matChoice {
             case .withMat:
-                MatCaptureView(project: project, style: .orbit, mat: ScanMat(size: matSize), onFinish: onFinish)
+                MatCaptureView(project: project, style: .orbit, mat: mat, onFinish: onFinish)
             case .withoutMat:
                 if caps.supportsGuidedCapture {
                     GuidedCaptureView(project: project, onFinish: onFinish)
@@ -35,7 +38,7 @@ struct CaptureContainerView: View {
         case .turntable:
             switch matChoice {
             case .withMat:
-                MatCaptureView(project: project, style: .turntable, mat: ScanMat(size: matSize), onFinish: onFinish)
+                MatCaptureView(project: project, style: .turntable, mat: mat, onFinish: onFinish)
             case .withoutMat:
                 PhotoCaptureView(project: project, style: .turntable, onFinish: onFinish)
             case nil:
@@ -68,14 +71,17 @@ struct CaptureContainerView: View {
                                      : "Coloque o objeto sobre o tapete impresso. O app mostra os ângulos que faltam, fotografa sozinho, dá escala real e remove o piso.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
-                        } icon: { Image(systemName: "circle.circle") }
+                        } icon: { Image(systemName: "checkerboard.rectangle") }
+                    }
+                    Picker("Desenho do tapete", selection: $matDesign) {
+                        ForEach(ScanMat.Design.allCases) { Text($0.title).tag($0) }
                     }
                     Picker("Tamanho do tapete", selection: $matSize) {
                         ForEach(ScanMat.Size.allCases) { Text($0.title).tag($0) }
                     }
-                    MatPrintLink(size: matSize)
+                    MatPrintLink(mat: mat)
                 } footer: {
-                    Text("Ainda não imprimiu? Use o botão acima e imprima em tamanho real (100%).")
+                    Text("Ainda não imprimiu? Use o botão acima e imprima em tamanho real (100%). O xadrez funciona melhor com objetos altos: o app se localiza com só um pedaço dele à vista.")
                 }
                 Section {
                     Button {

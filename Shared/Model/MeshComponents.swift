@@ -44,6 +44,20 @@ nonisolated extension ScanMesh {
         return keepingTriangles(biggest)
     }
 
+    /// Mantém só a parte conectada mais perto de um ponto (o objeto que o usuário tocou).
+    func component(near point: SIMD3<Float>) -> ScanMesh {
+        var best: (distance: Float, part: [Int])?
+        for part in connectedComponents() {
+            for i in part {
+                let t = triangles[i]
+                let center = (positions[Int(t.x)] + positions[Int(t.y)] + positions[Int(t.z)]) / 3
+                let d = simd_distance_squared(center, point)
+                if d < best?.distance ?? .infinity { best = (d, part) }
+            }
+        }
+        return best.map { keepingTriangles($0.part) } ?? self
+    }
+
     /// Cópia com outro nome (usado no nome dos arquivos exportados).
     func renamed(_ newName: String) -> ScanMesh {
         var m = self
@@ -63,7 +77,7 @@ nonisolated extension ScanMesh {
 
     /// Para cada vértice, o índice do primeiro vértice na mesma posição (com tolerância de
     /// 1 milionésimo do tamanho do objeto).
-    private func weldedVertexIDs() -> [Int] {
+    func weldedVertexIDs() -> [Int] {
         let b = bounds
         let tolerance = max(simd_length(b.max - b.min) * 1e-6, 1e-9)
         var first: [SIMD3<Int32>: Int] = [:]

@@ -10,10 +10,19 @@ struct MacLinkView: View {
         NavigationStack {
             List {
                 Section {
-                    Text("Abra o **Easy 3D Scanner Studio** no Mac, na mesma rede Wi‑Fi. As fotos são enviadas ao Mac, que faz a reconstrução em qualidade máxima e devolve o modelo pronto.")
+                    Text("Abra o **Easy 3D Scanner Studio** no Mac, na mesma rede Wi‑Fi, de preferência a de 5 GHz. As fotos são enviadas ao Mac, que faz a reconstrução em qualidade máxima e devolve o modelo pronto.")
                         .font(.callout)
                     Label(macLink.status, systemImage: macLink.isConnected ? "checkmark.circle.fill" : "antenna.radiowaves.left.and.right")
                         .foregroundStyle(macLink.isConnected ? .green : .secondary)
+                    if macLink.isConnected, let network = macLink.network {
+                        Label(macLink.isPeerToPeer ? "Wi‑Fi direto com o Mac (sem roteador)" : network.title,
+                              systemImage: network.isSlow && !macLink.isPeerToPeer ? "wifi.exclamationmark" : "wifi")
+                            .font(.callout)
+                            .foregroundStyle(network.isSlow && !macLink.isPeerToPeer ? .orange : .secondary)
+                        if network.isSlow && !macLink.isPeerToPeer {
+                            Text(LinkNetworkInfo.slowAdvice).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 Section("Macs encontrados") {
                     if macLink.discovered.isEmpty {

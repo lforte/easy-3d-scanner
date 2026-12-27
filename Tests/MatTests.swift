@@ -20,7 +20,7 @@ struct MatTests {
     }
 
     @Test func matImageIsDeterministicAndTextured() throws {
-        let mat = ScanMat(size: .a4)
+        let mat = ScanMat(size: .a4, design: .ring)
         let a = try #require(mat.makeImage(pixels: 512))
         let b = try #require(mat.makeImage(pixels: 512))
         let pa = pixels(a)
@@ -41,13 +41,13 @@ struct MatTests {
     }
 
     @Test func pdfHasRealPageSize() throws {
-        for size in ScanMat.Size.allCases {
-            let data = ScanMat(size: size).makePDF()
+        for design in ScanMat.Design.allCases { for size in ScanMat.Size.allCases {
+            let data = ScanMat(size: size, design: design).makePDF()
             #expect(data.starts(with: Array("%PDF".utf8)))
             let doc = try #require(CGPDFDocument(CGDataProvider(data: data as CFData)!))
             let box = try #require(doc.page(at: 1)).getBoxRect(.mediaBox)
             #expect(abs(box.width - size.pageSize.width) < 0.5 && abs(box.height - size.pageSize.height) < 0.5)
-        }
+        } }
     }
 
     /// Câmera a 40 cm, olhando para o centro do tapete com 45° de elevação.
@@ -59,7 +59,7 @@ struct MatTests {
         let up = simd_cross(back, right)
         let pose = simd_float4x4(SIMD4(right, 0), SIMD4(up, 0), SIMD4(back, 0), SIMD4(eye, 1))
         let k = simd_float3x3(SIMD3(1500, 0, 0), SIMD3(0, 1500, 0), SIMD3(960, 720, 1))
-        return MatFrameInfo(imageWidth: 1920, imageHeight: 1440, intrinsics: k, cameraInMat: pose, mat: ScanMat(size: .a4))
+        return MatFrameInfo(imageWidth: 1920, imageHeight: 1440, intrinsics: k, cameraInMat: pose, mat: ScanMat(size: .a4, design: .ring))
     }
 
     @Test func projectionAndMask() throws {
@@ -99,11 +99,18 @@ struct MatTests {
         let angles = MatCoverage.angles(cameraInMat: frame.cameraTransform)
         #expect(abs(angles.azimuth - 100) < 0.1 && abs(angles.elevation - 45) < 0.1 && abs(angles.distance - 0.4) < 0.001)
         let cell = MatCoverage.cell(for: angles)
-        #expect(cell == MatCoverage.Cell(band: 1, sector: 6))
+        #expect(cell == MatCoverage.Cell(band: 2, sector: 6))
 
         var coverage = MatCoverage()
         for s in 0..<(MatCoverage.sectors - 2) { coverage.mark(.init(band: 0, sector: s)) }
         #expect(coverage.isBandComplete(0) && !coverage.isBandComplete(1) && coverage.completedBands == 1)
+        // A faixa rente é um extra: a cobertura completa depende só das outras três
+        #expect(!coverage.isComplete)
+        for band in MatCoverage.requiredBands { for s in 0..<MatCoverage.sectors { coverage.mark(.init(band: band, sector: s)) } }
+        #expect(coverage.isComplete)
+        // Uma foto a 28° não pode mais impedir a foto a 12° no mesmo ângulo
+        let low = MatCoverage.cell(for: .init(azimuth: 0, elevation: 12, distance: 0.4))
+        #expect(low?.band == 0 && MatCoverage.cell(for: .init(azimuth: 0, elevation: 28, distance: 0.4))?.band == 1)
     }
 
     @Test func similarityRecoversKnownTransform() throws {
@@ -165,13 +172,16 @@ struct MatTests {
         guard let dir = ProcessInfo.processInfo.environment["E3DS_EXPORT_DIR"] else { return }
         let folder = URL(fileURLWithPath: dir)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let image = try #require(ScanMat().makeImage(pixels: 1024))
-        let dest = try #require(CGImageDestinationCreateWithURL(folder.appendingPathComponent("tapete.png") as CFURL,
-                                                                 UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, image, nil)
-        #expect(CGImageDestinationFinalize(dest))
-        for size in ScanMat.Size.allCases {
-            try ScanMat(size: size).makePDF().write(to: folder.appendingPathComponent("tapete-\(size.rawValue).pdf"))
+        for design in ScanMat.Design.allCases {
+            let image = try #require(ScanMat(design: design).makeImage(pixels: 1024))
+            let dest = try #require(CGImageDestinationCreateWithURL(folder.appendingPathComponent("tapete-\(design.rawValue).png") as CFURL,
+                                                                     UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, image, nil)
+            #expect(CGImageDestinationFinalize(dest))
+            for size in ScanMat.Size.allCases {
+                try ScanMat(size: size, design: design).makePDF()
+                    .write(to: folder.appendingPathComponent("tapete-\(design.rawValue)-\(size.rawValue).pdf"))
+            }
         }
     }
 }

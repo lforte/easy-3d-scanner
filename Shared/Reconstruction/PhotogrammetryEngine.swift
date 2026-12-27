@@ -64,7 +64,10 @@ nonisolated struct ReconstructionRequest: Codable, Sendable, Equatable {
 
 /// Eventos emitidos durante a reconstrução.
 nonisolated enum ReconstructionEvent: Sendable {
+    /// Fração negativa ou campos nulos significam "sem novidade" (ver `ProgressTracker`).
     case progress(fraction: Double, stage: String?, remaining: TimeInterval?)
+    /// Começou uma fase com barra própria (ex.: enviar as fotos, depois reconstruir).
+    case phase(String)
     case message(String)
     case completed(URL)
 }
@@ -155,6 +158,9 @@ nonisolated enum PhotogrammetryEngine {
                     // Fotos com a gravidade medida (TrueDepth/órbita): permitem deixar o modelo em pé
                     let gravity = usesMat ? [] : images.map { GravityInfo.load(forImage: $0)?.vector }
                     let usesGravity = gravity.filter { $0 != nil }.count >= 5
+                    // Objeto escolhido com um toque na captura: vale mesmo com a separação por IA desligada
+                    let selections = images.map { ObjectSelection.load(forImage: $0) }
+                    let useMask = request.useAIMasking || selections.contains { $0 != nil }
 
                     let session: PhotogrammetrySession
                     // Parte da barra de progresso já usada pelo alinhamento antecipado da cabeça
@@ -164,11 +170,11 @@ nonisolated enum PhotogrammetryEngine {
                         progressStart = headAlignmentShare
                     } else if usesGravity {
                         // Amostras numeradas (para casar com as poses), com a profundidade embutida no HEIC
-                        session = try PhotogrammetrySession(input: plainSamples(images: images, mask: request.useAIMasking),
+                        session = try PhotogrammetrySession(input: plainSamples(images: images, mask: useMask, selections: selections),
                                                             configuration: config)
-                    } else if request.useAIMasking || usesMat {
+                    } else if useMask || usesMat {
                         continuation.yield(.message(usesMat ? "Usando o tapete para isolar o objeto…" : "Separando o objeto do fundo com IA…"))
-                        session = try PhotogrammetrySession(input: maskedSamples(images: images, frames: frames),
+                        session = try PhotogrammetrySession(input: maskedSamples(images: images, frames: frames, selections: selections),
                                                             configuration: config)
                     } else {
                         session = try PhotogrammetrySession(input: imagesFolder, configuration: config)
@@ -181,15 +187,24 @@ nonisolated enum PhotogrammetryEngine {
                     try session.process(requests: requests)
                     // O modelo só é anunciado no fim, depois de o alinhamento (se houver) estar gravado.
                     var finishedModel: URL?
+                    // Cada aviso sai completo (fração, etapa e tempo), para a tela não piscar
+                    var tracker = ProgressTracker(stage: stageName(.preProcessing))
+                    tracker.update(fraction: progressStart, stage: nil, remaining: nil)
+                    func report() {
+                        continuation.yield(.progress(fraction: tracker.fraction, stage: tracker.stage, remaining: tracker.remaining()))
+                    }
 
                     for try await output in session.outputs {
                         try Task.checkCancellation()
                         switch output {
-                        case .requestProgress(_, let fraction):
-                            continuation.yield(.progress(fraction: progressStart + fraction * (1 - progressStart), stage: nil, remaining: nil))
-                        case .requestProgressInfo(_, let info):
-                            continuation.yield(.progress(fraction: -1, stage: info.processingStage.map(stageName),
-                                                         remaining: info.estimatedRemainingTime))
+                        // Só o pedido do modelo conta: o das poses tem barra própria e faria a etapa alternar
+                        case .requestProgress(.modelFile, let fraction):
+                            tracker.update(fraction: progressStart + fraction * (1 - progressStart), stage: nil, remaining: nil)
+                            report()
+                        case .requestProgressInfo(.modelFile, let info):
+                            tracker.update(fraction: -1, stage: info.processingStage.map(stageName),
+                                           remaining: info.estimatedRemainingTime)
+                            report()
                         case .requestComplete(_, .modelFile(let url)):
                             finishedModel = url
                         case .requestComplete(_, .poses(let poses)):
@@ -237,12 +252,15 @@ nonisolated enum PhotogrammetryEngine {
     /// Sequência preguiçosa de amostras com máscara (gera uma por vez, economizando memória).
     /// Com tapete: máscara = tapete ∪ (volume acima dele ∩ Vision). Sem tapete: só o Vision.
     /// O `id` de cada amostra é o índice da foto, para casar com as poses depois.
-    private static func maskedSamples(images: [URL], frames: [MatFrameInfo?]) -> some Sequence<PhotogrammetrySample> {
+    private static func maskedSamples(images: [URL], frames: [MatFrameInfo?],
+                                      selections: [ObjectSelection?]) -> some Sequence<PhotogrammetrySample> {
         let context = CIContext()
         return images.indices.lazy.compactMap { index -> PhotogrammetrySample? in
             guard let buffer = ObjectMasker.pixelBuffer(from: images[index], context: context) else { return nil }
             var sample = PhotogrammetrySample(id: index, image: buffer)
-            let vision = ObjectMasker.mask(for: buffer)
+            // A imagem já vem girada pelo EXIF; a seleção foi gravada como o sensor vê
+            let selection = selections[index].map { $0.oriented(exif: ExifOrientation.value(of: images[index])) }
+            let vision = ObjectMasker.mask(for: buffer, selection: selection)
             if let frame = frames[index], frame.imageWidth == CVPixelBufferGetWidth(buffer),
                frame.imageHeight == CVPixelBufferGetHeight(buffer) {
                 sample.objectMask = frame.makeMask(visionMask: vision)
@@ -311,7 +329,8 @@ nonisolated enum PhotogrammetryEngine {
     /// Amostras sem tapete, numeradas pelo índice da foto. A imagem fica na orientação do sensor para
     /// coincidir com o mapa de profundidade (TrueDepth/LiDAR), que é anexado quando existe.
     /// Com `headHeight`, só os metros de cima da pessoa entram (ver `HeadMask`).
-    private static func plainSamples(images: [URL], mask: Bool = false, headHeight: Float? = nil) -> some Sequence<PhotogrammetrySample> {
+    private static func plainSamples(images: [URL], mask: Bool = false, selections: [ObjectSelection?] = [],
+                                     headHeight: Float? = nil) -> some Sequence<PhotogrammetrySample> {
         let context = CIContext()
         return images.indices.lazy.compactMap { index -> PhotogrammetrySample? in
             guard let buffer = ObjectMasker.pixelBuffer(from: images[index], context: context, applyOrientation: false) else { return nil }
@@ -321,7 +340,7 @@ nonisolated enum PhotogrammetryEngine {
                 sample.objectMask = HeadMask.pixelBuffer(forImage: images[index], width: CVPixelBufferGetWidth(buffer),
                                                          height: CVPixelBufferGetHeight(buffer), keeping: headHeight)
             } else if mask {
-                sample.objectMask = ObjectMasker.mask(for: buffer)
+                sample.objectMask = ObjectMasker.mask(for: buffer, selection: selections.isEmpty ? nil : selections[index])
             }
             return sample
         }

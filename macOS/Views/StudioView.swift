@@ -24,6 +24,13 @@ struct StudioView: View {
                 Section("Conexão") {
                     Label(server.statusMessage, systemImage: server.isListening ? "dot.radiowaves.left.and.right" : "wifi.exclamationmark")
                         .font(.callout)
+                    if let ghz = server.wifiGHz {
+                        let network = LinkNetworkInfo(wifiGHz: ghz)
+                        Label(network.title, systemImage: network.isSlow ? "wifi.exclamationmark" : "wifi")
+                            .font(.callout)
+                            .foregroundStyle(network.isSlow ? .orange : .secondary)
+                            .help(network.isSlow ? LinkNetworkInfo.slowAdvice : "Faixa rápida para receber as fotos do iPhone.")
+                    }
                     ForEach(server.connectedDevices, id: \.self) { Label($0, systemImage: "iphone") }
                 }
                 Section("Trabalhos") {
@@ -70,6 +77,13 @@ struct StudioView: View {
                 JobDetailView(job: job).id(job.id)
             } else {
                 localPanel
+            }
+        }
+        .task {
+            // A faixa muda quando o Mac troca de rede
+            while !Task.isCancelled {
+                server.refreshNetwork()
+                try? await Task.sleep(for: .seconds(20))
             }
         }
         .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder]) { result in
@@ -134,8 +148,9 @@ private struct JobRow: View {
                 .font(.caption).foregroundStyle(.secondary)
             Text(job.imagesDeleted ? "\(job.source) • fotos apagadas" : "\(job.source) • \(job.receivedImages) fotos")
                 .font(.caption).foregroundStyle(.secondary)
-            if job.isRunning {
-                ProgressView(value: max(0, min(1, job.fraction))) { Text(job.stage).font(.caption2) }
+            if job.isRunning || job.isReceiving {
+                ProgressView(value: job.progress.fraction) { Text(job.progress.stage ?? job.stage).font(.caption2) }
+                    .transaction { $0.animation = nil }
             } else {
                 Text(job.stage).font(.caption).foregroundStyle(job.errorMessage == nil ? Color.secondary : Color.red)
             }
@@ -160,16 +175,10 @@ private struct JobDetailView: View {
         VStack(spacing: 0) {
             if let editor {
                 InteractiveSceneView(editor: editor)
-            } else if job.isRunning {
-                VStack(spacing: 12) {
-                    ProgressView(value: max(0, min(1, job.fraction))).frame(maxWidth: 400)
-                    Text(job.stage)
-                    if let r = job.remaining, r > 0 {
-                        Text("Tempo restante: \(Duration.seconds(r).formatted(.units(allowed: [.hours, .minutes, .seconds])))")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if job.isRunning || job.isReceiving {
+                ReconstructionProgressView(progress: job.progress)
+                    .frame(maxWidth: 400)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = job.errorMessage {
                 ContentUnavailableView {
                     Label("Falhou", systemImage: "exclamationmark.triangle")
@@ -276,6 +285,10 @@ private struct JobDetailView: View {
             try ScanMesh.loadForEditing(model: url, folder: dir)
         }).value {
             let newEditor = MeshEditor(mesh: loaded.mesh, saveFolder: dir, isEdited: loaded.isEdited)
+            if !loaded.isEdited {
+                newEditor.scaleNote = ScaleSource.note(model: url, mode: job.request.mode,
+                                                       images: PhotogrammetryEngine.imageURLs(in: job.imagesFolder))
+            }
             editor = newEditor
             UnsavedEditsGuard.shared.editor = newEditor
             UnsavedEditsGuard.shared.jobName = job.name

@@ -38,9 +38,11 @@ final class StudioJob: Identifiable {
     var linkedToDevice = false
     var expectedImages = 0
     var receivedImages = 0
-    var fraction: Double = 0
+    /// Barra, etapa e tempo restante do processamento.
+    var progress = ProgressTracker()
     var stage = "Aguardando"
-    var remaining: TimeInterval?
+    /// Fotos chegando do iPhone agora.
+    var isReceiving = false
     var messages: [String] = []
     var outputURL: URL?
     var errorMessage: String?
@@ -148,6 +150,7 @@ final class StudioServer {
 
     func start() {
         guard listener == nil else { return }
+        refreshNetwork()
         do {
             let listener = try NWListener(using: ScanLink.parameters())
             listener.service = NWListener.Service(name: Host.current().localizedName ?? "Mac", type: ScanLink.serviceType)
@@ -174,6 +177,16 @@ final class StudioServer {
         }
     }
 
+    /// Faixa do Wi‑Fi do Mac, para a tela e para o iPhone.
+    private(set) var wifiGHz: Double?
+
+    func refreshNetwork() { wifiGHz = WiFiStatus.bandGHz() }
+
+    private func networkInfo(for link: LinkConnection) -> LinkNetworkInfo {
+        refreshNetwork()
+        return LinkNetworkInfo(wifiGHz: wifiGHz, usesCable: link.usesCable)
+    }
+
     // MARK: - Conexões remotas
 
     private func accept(_ link: LinkConnection) {
@@ -189,6 +202,7 @@ final class StudioServer {
             defer {
                 connections[key] = nil
                 connectedDevices.removeAll { $0 == deviceName }
+                currentJob?.isReceiving = false
                 if let job = currentJob, !job.isRunning {
                     job.stage = "Interrompido"
                     job.errorMessage = "A conexão caiu durante o envio. Envie de novo pelo iPhone: só as fotos que faltam serão enviadas."
@@ -205,7 +219,8 @@ final class StudioServer {
                         deviceName = hello.deviceName
                         peerVersion = hello.protocolVersion
                         connectedDevices.append(deviceName)
-                        try await link.send(LinkMessage(.hello, LinkHello(deviceName: Host.current().localizedName ?? "Mac", canProcess: true)))
+                        try await link.send(LinkMessage(.hello, LinkHello(deviceName: Host.current().localizedName ?? "Mac", canProcess: true,
+                                                                                  network: networkInfo(for: link))))
 
                     case .jobStart:
                         let start = try msg.decode(LinkJobStart.self)
@@ -236,6 +251,8 @@ final class StudioServer {
                         job.save()
                         receivedNewFiles = false
                         currentJob = job
+                        job.isReceiving = true
+                        job.progress.begin(stage: "Recebendo fotos do \(deviceName)")
                         if peerVersion >= 2 {
                             let files = (try? FileManager.default.contentsOfDirectory(atPath: job.imagesFolder.path)) ?? []
                             try await link.send(LinkMessage(.jobStatus, LinkJobStatus(jobID: job.id, files: files)))
@@ -249,11 +266,13 @@ final class StudioServer {
                         receivedNewFiles = true
                         guard !CaptureSidecars.isSidecar(safeName) else { break } // dados do tapete/gravidade não contam como foto
                         job.countImages()
-                        job.fraction = Double(job.receivedImages) / Double(max(1, job.expectedImages))
+                        job.progress.update(fraction: Double(job.receivedImages) / Double(max(1, job.expectedImages)),
+                                            stage: nil, remaining: nil)
 
                     case .jobEnd:
                         guard let job = currentJob else { break }
                         currentJob = nil
+                        job.isReceiving = false
                         if !receivedNewFiles, !requestChanged, let url = job.outputURL,
                            FileManager.default.fileExists(atPath: url.path) {
                             // Nada mudou desde o último processamento: só reenvia o modelo
@@ -298,6 +317,7 @@ final class StudioServer {
                         try await link.send(LinkMessage(.sync, LinkSync(projects: updates)))
 
                     case .cancel:
+                        currentJob?.isReceiving = false
                         currentJob = nil
 
                     default:
@@ -467,7 +487,8 @@ final class StudioServer {
     /// Executa a fotogrametria e, se houver um iPhone esperando, envia progresso e resultado.
     private func run(_ job: StudioJob, reportingTo link: LinkConnection?) async {
         job.isRunning = true
-        job.fraction = 0
+        job.isReceiving = false
+        job.progress.begin(stage: "Preparando a reconstrução")
         job.stage = "Reconstruindo"
         job.errorMessage = nil
         // Nome do arquivo pelo ID: renomear o trabalho não "perde" o modelo
@@ -477,10 +498,10 @@ final class StudioServer {
                                                                         workFolder: job.photogrammetryWorkFolder) {
                 switch event {
                 case .progress(let f, let s, let r):
-                    if f >= 0 { job.fraction = f }
-                    if let s { job.stage = s }
-                    job.remaining = r
+                    job.progress.update(fraction: f, stage: s, remaining: r)
                     try? await link?.send(LinkMessage(.progress, LinkProgress(jobID: job.id, fraction: f, stage: s, remaining: r)))
+                case .phase(let name):
+                    job.progress.begin(stage: name)
                 case .message(let m):
                     job.messages.append(m)
                     try? await link?.send(LinkMessage(.progress, LinkProgress(jobID: job.id, fraction: -1, message: m)))
@@ -493,7 +514,6 @@ final class StudioServer {
                 }
             }
             job.stage = "Concluído"
-            job.fraction = 1
             job.isRunning = false
             job.save()
             if let link, let url = job.outputURL {

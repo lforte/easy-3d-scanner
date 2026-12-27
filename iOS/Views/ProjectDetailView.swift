@@ -7,9 +7,7 @@ struct ProjectDetailView: View {
     let projectID: UUID
 
     @State private var job: Task<Void, Never>?
-    @State private var fraction: Double = 0
-    @State private var stage: String?
-    @State private var remaining: TimeInterval?
+    @State private var progress = ProgressTracker()
     @State private var log: [String] = []
     @State private var errorMessage: String?
     @State private var highSensitivity = false
@@ -103,15 +101,7 @@ struct ProjectDetailView: View {
 
             if job != nil {
                 Section("Reconstruindo") {
-                    if fraction >= 0 {
-                        ProgressView(value: fraction) { Text(stage ?? "Processando…") }
-                    } else {
-                        ProgressView { Text(stage ?? "Processando…") }
-                    }
-                    if let remaining, remaining > 0 {
-                        Text("Tempo restante: \(Duration.seconds(remaining).formatted(.units(allowed: [.minutes, .seconds])))")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
+                    ReconstructionProgressView(progress: progress)
                     Button("Cancelar", role: .destructive) { job?.cancel(); job = nil }
                 }
             } else {
@@ -191,9 +181,7 @@ struct ProjectDetailView: View {
     private func startDepthReconstruction(_ project: ScanProject) {
         errorMessage = nil
         log.removeAll()
-        fraction = 0
-        stage = nil
-        remaining = nil
+        progress = ProgressTracker()
         let folder = library.modelFolder(for: project)
         // Modelo novo: a versão editada do anterior não vale mais
         MeshArchive.delete(in: folder)
@@ -209,7 +197,7 @@ struct ProjectDetailView: View {
             }
         }
         job = Task {
-            let updates = Task { for await (f, s) in stream { fraction = f; stage = s } }
+            let updates = Task { for await (f, s) in stream { progress.update(fraction: f, stage: s, remaining: nil) } }
             do {
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 updates.cancel()
@@ -230,8 +218,7 @@ struct ProjectDetailView: View {
     private func start(_ project: ScanProject, remote: Bool) {
         errorMessage = nil
         log.removeAll()
-        fraction = 0
-        stage = nil
+        progress = ProgressTracker()
         let images = library.imagesFolder(for: project)
         let output = library.modelFolder(for: project).appendingPathComponent("modelo.usdz")
         try? FileManager.default.createDirectory(at: library.modelFolder(for: project), withIntermediateDirectories: true)
@@ -252,9 +239,9 @@ struct ProjectDetailView: View {
                 for try await event in stream {
                     switch event {
                     case .progress(let f, let s, let r):
-                        if f >= 0 { fraction = f }
-                        if let s { stage = s }
-                        remaining = r
+                        progress.update(fraction: f, stage: s, remaining: r)
+                    case .phase(let name):
+                        progress.begin(stage: name)
                     case .message(let m):
                         log.append(m)
                     case .completed(let url):

@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import simd
 
 /// Intrínsecos de uma câmera pinhole, em pixels da imagem a que se referem.
@@ -326,6 +327,13 @@ nonisolated struct DepthFrame: Sendable {
 
 /// Sentido "para cima" na imagem crua (como o sensor gravou) para cada orientação EXIF (1...8).
 nonisolated enum ExifOrientation {
+    /// Orientação gravada no arquivo (1 se não houver).
+    static func value(of url: URL) -> Int {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return 1 }
+        return (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+    }
+
     static func imageUp(_ orientation: Int) -> SIMD2<Float> {
         switch orientation {
         case 3, 4: return SIMD2(0, 1)   // linha 0 embaixo

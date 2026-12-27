@@ -4,13 +4,14 @@ import CoreText
 
 /// "Tapete Easy3D": marcador impresso que fica debaixo do objeto durante a captura.
 ///
-/// Desenho próprio (diferente do tapete do Qlone): um disco com um **anel codificado** de 48 setores,
-/// um **anel de textura** com formas aleatórias em preto, verde-azulado e laranja, e uma área central
-/// lisa onde o objeto é colocado. O desenho é gerado por código a partir de uma semente fixa, então a
-/// imagem que o ARKit procura é sempre idêntica à que foi impressa.
+/// Há dois desenhos, os dois gerados por código a partir de uma semente fixa:
+/// - **Xadrez** (atual, ver `MatTags`): tabuleiro com um código em cada casa branca. O próprio app lê os
+///   códigos (`MatTagDetector`) e continua funcionando com boa parte do tapete escondida pelo objeto.
+/// - **Redondo** (antigo): um anel codificado de 48 setores, um anel de formas aleatórias e o centro liso.
+///   Quem o reconhece é o ARKit. Continua aceito, para quem já imprimiu.
 ///
 /// Para que serve:
-/// - O ARKit reconhece o tapete e informa, a cada quadro, a posição exata da câmera em relação a ele
+/// - O app sabe, a cada quadro, a posição exata da câmera em relação ao tapete
 ///   (em metros). Com isso o app mostra a cobertura de ângulos, dispara as fotos sozinho e detecta a
 ///   volta completa no turntable (o tapete gira junto com o objeto).
 /// - Cada foto ganha uma máscara: tudo que está fora do tapete e do volume acima dele é ignorado.
@@ -20,9 +21,9 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
 
     /// Tamanhos de impressão disponíveis.
     enum Size: String, Codable, CaseIterable, Identifiable, Sendable {
-        /// 18 cm: cabe em A4 e Carta. Objetos de até ~12 cm de base.
+        /// 18 cm de largura: cabe em A4 e Carta. Objetos de até ~12 cm de base.
         case a4
-        /// 27 cm: folha A3. Objetos de até ~20 cm de base.
+        /// 27 cm de largura: folha A3. Objetos de até ~20 cm de base, ou altos.
         case a3
 
         var id: String { rawValue }
@@ -48,12 +49,57 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
         }
     }
 
-    var size: Size
+    enum Design: String, Codable, CaseIterable, Identifiable, Sendable {
+        case checker, ring
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .checker: return "Xadrez (novo)"
+            case .ring: return "Redondo (antigo)"
+            }
+        }
+    }
 
-    init(size: Size = .a4) { self.size = size }
+    var size: Size
+    var design: Design
+
+    init(size: Size = .a4, design: Design = .checker) {
+        self.size = size
+        self.design = design
+    }
+
+    /// Capturas feitas antes do tapete xadrez não gravavam o desenho: eram todas com o redondo.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        size = try c.decode(Size.self, forKey: .size)
+        design = try c.decodeIfPresent(Design.self, forKey: .design) ?? .ring
+    }
 
     /// Largura física em metros.
     var width: Double { size.width }
+
+    /// Altura física em metros (o redondo cabe num quadrado; o xadrez é retangular).
+    var height: Double {
+        design == .ring ? width : MatTags.squareSize(size) * Double(MatTags.rows)
+    }
+
+    /// Contorno no plano do tapete (metros; x para a direita, y para baixo), usado na máscara.
+    func outline(segments: Int = 72) -> [SIMD2<Float>] {
+        switch design {
+        case .ring:
+            let r = Float(radius) * 0.99
+            return (0..<segments).map { i in
+                let a = Float(i) / Float(segments) * 2 * .pi
+                return SIMD2(r * cos(a), r * sin(a))
+            }
+        case .checker:
+            let w = Float(width / 2), h = Float(height / 2)
+            return [SIMD2(-w, -h), SIMD2(w, -h), SIMD2(w, h), SIMD2(-w, h)]
+        }
+    }
+
+    /// Raio do volume, acima do tapete, onde o objeto pode estar.
+    var objectRadius: Double { design == .ring ? radius : height / 2 }
 
     // MARK: - Geometria (frações do raio = metade da largura)
 
@@ -79,8 +125,15 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
 
     // MARK: - Desenho
 
-    /// Desenha o tapete no quadrado `rect` de um contexto com origem no canto inferior esquerdo (padrão do Core Graphics).
+    /// Desenha o tapete em `rect` num contexto com origem no canto inferior esquerdo (padrão do Core Graphics).
     func draw(in ctx: CGContext, rect: CGRect) {
+        switch design {
+        case .checker: MatTags.draw(size: size, in: ctx, rect: rect)
+        case .ring: drawRing(in: ctx, rect: rect)
+        }
+    }
+
+    private func drawRing(in ctx: CGContext, rect: CGRect) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         // Sistema de coordenadas unitário: centro (0,0), raio 1, y para cima.
@@ -189,10 +242,11 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
     /// Imagem do tapete (para o `ARReferenceImage`), com `pixels` de largura.
     func makeImage(pixels: Int = 1024) -> CGImage? {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+        let rows = Int((Double(pixels) * height / width).rounded())
+        guard let ctx = CGContext(data: nil, width: pixels, height: rows, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.interpolationQuality = .high
-        draw(in: ctx, rect: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        draw(in: ctx, rect: CGRect(x: 0, y: 0, width: pixels, height: rows))
         return ctx.makeImage()
     }
 
@@ -205,19 +259,21 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
         ctx.beginPDFPage(nil)
 
         let mmToPt = 72.0 / 25.4
-        let matPt = width * 1000 * mmToPt
+        let matPt = width * 1000 * mmToPt, matHeightPt = height * 1000 * mmToPt
         let page = size.pageSize
-        let matRect = CGRect(x: (page.width - matPt) / 2, y: (page.height - matPt) / 2 + 30, width: matPt, height: matPt)
+        // O redondo sobra espaço na folha e fica um pouco acima do meio, como sempre foi impresso
+        let matRect = CGRect(x: (page.width - matPt) / 2, y: (page.height - matHeightPt) / 2 + (design == .ring ? 30 : 4),
+                             width: matPt, height: matHeightPt)
         draw(in: ctx, rect: matRect)
 
         let ink = CGColor(red: 0.1, green: 0.1, blue: 0.12, alpha: 1)
         Self.drawText("Tapete Easy 3D Scanner — \(size.title)", in: ctx,
-                      at: CGPoint(x: matRect.minX, y: matRect.maxY + 34), size: 16, color: ink, bold: true)
+                      at: CGPoint(x: matRect.minX, y: matRect.maxY + (design == .ring ? 34 : 21)), size: design == .ring ? 16 : 13, color: ink, bold: true)
         Self.drawText("Imprima em 100% (tamanho real, sem \"ajustar à página\"). Papel fosco funciona melhor que brilhante.",
-                      in: ctx, at: CGPoint(x: matRect.minX, y: matRect.maxY + 16), size: 9, color: ink, bold: false)
+                      in: ctx, at: CGPoint(x: matRect.minX, y: matRect.maxY + (design == .ring ? 16 : 8)), size: 9, color: ink, bold: false)
 
         // Régua de 50 mm para conferir a escala da impressão
-        let barY = matRect.minY - 34
+        let barY = matRect.minY - (design == .ring ? 34 : 15)
         let barLen = 50 * mmToPt
         ctx.setStrokeColor(ink)
         ctx.setLineWidth(1)
@@ -230,7 +286,7 @@ nonisolated struct ScanMat: Codable, Hashable, Sendable {
         Self.drawText("Esta régua deve medir exatamente 5 cm. Se não medir, ajuste a escala da impressão.",
                       in: ctx, at: CGPoint(x: matRect.minX + barLen + 10, y: barY - 3), size: 9, color: ink, bold: false)
         Self.drawText("Coloque o objeto no centro. Não dobre nem amasse o tapete. Gire o tapete junto com o objeto no modo turntable.",
-                      in: ctx, at: CGPoint(x: matRect.minX, y: barY - 22), size: 9, color: ink, bold: false)
+                      in: ctx, at: CGPoint(x: matRect.minX, y: barY - (design == .ring ? 22 : 17)), size: 9, color: ink, bold: false)
 
         ctx.endPDFPage()
         ctx.closePDF()

@@ -23,14 +23,18 @@ Meta: ser tão fácil de usar e tão preciso quanto os melhores scanners da App 
 
 ### Tapete Easy3D (marcador impresso)
 
-Nos modos **Fotogrametria** e **Turntable** você pode colocar o objeto sobre o **Tapete Easy3D**, um
-marcador circular que o próprio app gera em PDF (A4/Carta de 18 cm ou A3 de 27 cm). O desenho é
-original: um anel codificado de 48 setores, um anel de formas aleatórias e uma área central lisa.
+Nos modos **Fotogrametria** e **Turntable** você pode colocar o objeto sobre o **Tapete Easy3D**, que o
+próprio app gera em PDF (A4/Carta ou A3). Há dois desenhos:
 
-- **Durante a captura**: o ARKit reconhece o tapete e calcula a posição da câmera em relação a ele. O
-  app mostra um radar com 3 alturas × 24 ângulos, fotografa sozinho cada ângulo novo e avisa quando
-  uma volta termina. No turntable o tapete gira junto com o objeto, então a volta completa é
-  detectada automaticamente.
+- **Xadrez** (padrão): 5 × 7 casas de 36 mm (A4) ou 54 mm (A3). Cada casa branca tem um código próprio, e as pretas
+  têm formas coloridas, inclusive no centro. Como o app identifica cada código sozinho, basta ver um pedaço do tapete:
+  um objeto alto pode esconder o resto. As casas de tamanho conhecido dão a escala do modelo.
+- **Anel** (o antigo): continua aceito, para quem já imprimiu.
+
+- **Durante a captura**: o app calcula a posição da câmera em relação ao tapete, mostra um radar com 4 alturas
+  (rente, baixa, média e alta) × 24 ângulos, fotografa sozinho cada ângulo novo e avisa quando uma volta termina.
+- **Quando o objeto esconde o tapete**: a posição é mantida por até 25 s pelo rastreamento do ARKit, e o disparo
+  automático continua.
 - **Máscara de cada foto**: tudo fora do tapete e do volume acima dele é ignorado (combinado com o
   recorte do Vision). O tapete entra na máscara de propósito, porque a textura dele ajuda a alinhar as fotos.
 - **Depois da reconstrução**: as posições de câmera calculadas pela fotogrametria (`.poses`) são
@@ -40,6 +44,23 @@ original: um anel codificado de 48 setores, um anel de formas aleatórias e uma 
 
 Cada foto ganha um arquivo `IMG_0001.mat.json` com a pose da câmera e os intrínsecos. Esses arquivos
 também vão para o Mac quando o processamento é remoto.
+
+### Câmera, nitidez e foco
+
+- **Câmera fixa**: o app não troca de lente (nem para a macro) no meio da captura. Você escolhe a câmera.
+- **Controles manuais**: foco, ISO, tempo de exposição, balanço de branco e, nos aparelhos com abertura variável
+  (iOS 27), a abertura. Cada um pode ficar automático ou travado.
+- **Fotos borradas são refeitas**: a nitidez de cada foto é medida na hora.
+- **Empilhamento de foco**: várias fotos com focos diferentes são alinhadas e combinadas numa só, na GPU. Precisa de
+  mão firme ou tripé; se as fotos não combinarem, o app fica com a mais nítida.
+
+### Editor: escala e impressão 3D
+
+- **Definir escala**: toque em dois pontos de distância conhecida (ou deixe o app marcar a altura, a largura, a
+  profundidade ou a maior medida) e digite o valor real. O editor diz se o tamanho atual foi medido ou é só estimado.
+- **Fechar para impressão 3D**: tapa a base e os buracos mantendo a textura e confere se a malha ficou fechada
+  (*watertight*). Nuvens de pontos e malhas defeituosas têm a superfície refeita. É um método geométrico: ele não
+  inventa detalhes do que a câmera não viu, como fazem os serviços de IA generativa.
 
 ### TrueDepth: três formas de processar
 
@@ -83,7 +104,8 @@ Os métodos foram desenvolvidos e comparados em branches separadas, cada uma com
 - **Object Capture / PhotogrammetrySession** (RealityKit): alinhamento de fotos, nuvem de pontos,
   malha, textura e separação automática do objeto (`isObjectMaskingEnabled`), tudo com ML on-device.
 - **Vision – `VNGenerateForegroundInstanceMaskRequest`**: segmentação de primeiro plano no Neural Engine (turntable e tapete).
-- **ARKit – rastreamento de imagem**: reconhece o Tapete Easy3D e mede a pose da câmera em relação a ele.
+  Toque no objeto na tela para escolher qual deles escanear; no LiDAR, o toque escolhe a parte da malha.
+- **ARKit – rastreamento de imagem**: reconhece o tapete de anel. O xadrez usa um detector próprio, em Swift.
 - **ARKit – classificação de malha**: identifica piso, parede e teto para isolar o objeto no LiDAR.
 - **Apple Intelligence (Foundation Models)** é um modelo de *linguagem*; ele não gera nuvens de pontos.
   O papel dele no futuro pode ser nomear/descrever modelos automaticamente.
@@ -97,6 +119,8 @@ ponto a ponto habilitado (a mesma tecnologia de rádio do AirDrop):
 
 1. Abra o **Easy 3D Scanner Studio** no Mac (mesma rede Wi‑Fi).
 2. No iPhone, toque em **Mac** e escolha o computador.
+   O app mostra a rede dos dois lados e avisa se ela for de 2,4 GHz. O iOS não deixa um app escolher a banda: para
+   mais velocidade, conecte os dois aparelhos na rede de 5 GHz.
 3. Ao processar um projeto, escolha **Processar no Mac**: as fotos são enviadas, o Mac reconstrói em
    qualidade *completa* (indisponível no iPhone) e devolve o USDZ pronto.
 
@@ -116,7 +140,7 @@ arquivos (OBJ, FBX/3DS com textura) são entregues também em `.zip`.
 
 ```
 Shared/            Código comum ao iOS e macOS
-  Model/           ScanMesh (malha neutra), ScanMode, MeshLoader (ModelIO), PLYReader
+  Model/           ScanMesh (malha neutra), MeshSolidifier (fecha o modelo), ScanMode, MeshLoader (ModelIO), PLYReader
   Export/          OBJ, FBX, 3DS, STL, 3MF, PLY
   Reconstruction/  PhotogrammetryEngine, ObjectMasker (IA de recorte), HeadMask (só a cabeça)
     DepthFusion/   Reconstrução TrueDepth no iPhone: ORB, RANSAC, ICP, grafo de poses, TSDF (Metal), textura

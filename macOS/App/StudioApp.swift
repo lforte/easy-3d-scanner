@@ -29,6 +29,12 @@ final class UnsavedEditsGuard {
 }
 
 final class StudioAppDelegate: NSObject, NSApplicationDelegate {
+    /// Aplica o ícone deste próprio app. Com várias cópias do Studio no Mac (compilações de outras branches usam
+    /// o mesmo identificador), o macOS pode mostrar no Dock o ícone de outra cópia, ou nenhum.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    }
+
     /// Fechar a janela encerra o app (e passa pela pergunta de salvar).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 

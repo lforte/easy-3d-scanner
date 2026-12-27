@@ -12,7 +12,7 @@ struct InteractiveSceneView: View {
     var body: some View {
         SceneCanvas(editor: editor)
             .overlay {
-                if editor.showsRotationRings { RotationRings(editor: editor) }
+                if editor.showsRotationRings, !editor.isMeasuring { RotationRings(editor: editor) }
             }
             .overlay(alignment: .topTrailing) {
                 AxisGizmo(editor: editor)
@@ -344,11 +344,15 @@ final class SceneCoordinator: NSObject, SCNSceneRendererDelegate {
     }
 
     @MainActor func select(at point: CGPoint, in view: SCNView) {
-        guard editor.isSelecting else { return }
+        guard editor.isSelecting || editor.isMeasuring else { return }
         let hits = view.hitTest(point, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue,
                                                  .ignoreHiddenNodes: true])
         guard let hit = hits.first(where: { $0.node === editor.modelNode }) else { return }
-        editor.toggleSelection(group: hit.geometryIndex, face: hit.faceIndex)
+        if editor.isMeasuring {
+            editor.addMeasurePoint(hit.simdLocalCoordinates)
+        } else {
+            editor.toggleSelection(group: hit.geometryIndex, face: hit.faceIndex)
+        }
     }
 
     #if os(iOS)

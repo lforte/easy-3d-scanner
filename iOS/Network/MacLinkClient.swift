@@ -16,6 +16,9 @@ final class MacLinkClient {
     private(set) var discovered: [DiscoveredMac] = []
     private(set) var connectedName: String?
     private(set) var status = "Procurando Macs na rede…"
+    /// Rede do Mac conectado (faixa do Wi‑Fi ou cabo) e se a ligação é direta, sem roteador.
+    private(set) var network: LinkNetworkInfo?
+    private(set) var isPeerToPeer = false
     /// Lido de `connectedName` (observado): `connection` é ignorada pela observação, e telas que só
     /// consultavam `isConnected` não eram atualizadas ao conectar.
     var isConnected: Bool { connectedName != nil }
@@ -159,7 +162,10 @@ final class MacLinkClient {
             try await link.send(LinkMessage(.hello, hello))
             let reply = try await link.receive()
             guard reply.kind == .hello else { throw LinkError.invalidFrame }
-            peerVersion = (try? reply.decode(LinkHello.self).protocolVersion) ?? 1
+            let macHello = try? reply.decode(LinkHello.self)
+            peerVersion = macHello?.protocolVersion ?? 1
+            network = macHello?.network
+            isPeerToPeer = link.isPeerToPeer
             connection = link
             connectedName = mac.name
             status = "Conectado a \(mac.name)"
@@ -179,6 +185,8 @@ final class MacLinkClient {
         connection?.cancel()
         connection = nil
         connectedName = nil
+        network = nil
+        isPeerToPeer = false
     }
 
     /// Envia as fotos para o Mac, acompanha o progresso e recebe o USDZ final em `outputURL`.
@@ -188,6 +196,7 @@ final class MacLinkClient {
                              request: ReconstructionRequest) -> AsyncThrowingStream<ReconstructionEvent, Error> {
         let link = connection
         let peerVersion = peerVersion
+        let network = network
         isBusy = true
         return AsyncThrowingStream { continuation in
             let task = Task { [weak self] in
@@ -211,12 +220,28 @@ final class MacLinkClient {
                             ? "O Mac já tem todas as fotos deste projeto."
                             : "Retomando: o Mac já tem \(files.count - missing.count) arquivos; enviando os \(missing.count) que faltam."))
                     }
+                    continuation.yield(.phase("Enviando fotos para o Mac"))
+                    let totalBytes = missing.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+                    var sentBytes = 0
+                    let uploadStart = Date()
                     for (i, url) in missing.enumerated() {
                         try Task.checkCancellation()
                         let data = try Data(contentsOf: url)
                         try await link.send(LinkMessage(.image, LinkImageHeader(jobID: jobID, index: i, fileName: url.lastPathComponent), payload: data))
-                        continuation.yield(.progress(fraction: Double(i + 1) / Double(missing.count), stage: "Enviando fotos para o Mac", remaining: nil))
+                        sentBytes += data.count
+                        // Só estima depois de 2 s: antes disso a velocidade ainda oscila muito
+                        let elapsed = Date().timeIntervalSince(uploadStart)
+                        let remaining = elapsed > 2 && sentBytes > 0 ? elapsed * Double(totalBytes - sentBytes) / Double(sentBytes) : nil
+                        continuation.yield(.progress(fraction: Double(i + 1) / Double(missing.count), stage: nil, remaining: remaining))
                     }
+                    let uploadTime = Date().timeIntervalSince(uploadStart)
+                    if sentBytes > 1_000_000, uploadTime > 0.2 {
+                        let size = ByteCountFormatter.string(fromByteCount: Int64(sentBytes), countStyle: .file)
+                        continuation.yield(.message(String(format: "Fotos enviadas pelo Wi‑Fi: %@ em %.0f s (%.0f MB/s).",
+                                                           size, uploadTime, Double(sentBytes) / 1e6 / uploadTime)))
+                    }
+                    if network?.isSlow == true { continuation.yield(.message(LinkNetworkInfo.slowAdvice)) }
+                    continuation.yield(.phase("Processando no Mac"))
                     try await link.send(LinkMessage(.jobEnd, LinkJobRef(jobID: jobID)))
 
                     while true {
@@ -225,7 +250,7 @@ final class MacLinkClient {
                         case .progress:
                             let p = try msg.decode(LinkProgress.self)
                             if let m = p.message { continuation.yield(.message(m)) }
-                            continuation.yield(.progress(fraction: p.fraction, stage: p.stage ?? "Processando no Mac", remaining: p.remaining))
+                            continuation.yield(.progress(fraction: p.fraction, stage: p.stage, remaining: p.remaining))
                         case .result:
                             try msg.payload.write(to: outputURL)
                             try? FileManager.default.removeItem(at: MatAlignment.url(forModel: outputURL))

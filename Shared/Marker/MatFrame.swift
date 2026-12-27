@@ -66,16 +66,12 @@ nonisolated struct MatFrameInfo: Codable, Sendable {
 
     /// Contorno do tapete na imagem (polígono).
     func matOutline(segments: Int = 72) -> [SIMD2<Float>] {
-        let r = Float(mat.radius) * 0.99
-        return (0..<segments).compactMap { i in
-            let a = Float(i) / Float(segments) * 2 * .pi
-            return project(SIMD3(r * cos(a), 0, r * sin(a)))
-        }
+        mat.outline(segments: segments).compactMap { project(SIMD3($0.x, 0, $0.y)) }
     }
 
     /// Silhueta do volume acima do tapete onde o objeto pode estar (cilindro), como polígono convexo.
     func objectVolumeOutline(heightFactor: Float = 1.6, segments: Int = 48) -> [SIMD2<Float>] {
-        let r = Float(mat.radius)
+        let r = Float(mat.objectRadius)
         let h = Float(mat.width) * heightFactor
         var pts: [SIMD2<Float>] = []
         for i in 0..<segments {
@@ -127,8 +123,13 @@ nonisolated struct MatFrameInfo: Codable, Sendable {
 /// Divide a "cúpula" acima do tapete em faixas de altura × setores de ângulo e marca quais já têm foto.
 nonisolated struct MatCoverage: Sendable {
     /// Faixas de elevação da câmera (graus acima do plano do tapete).
-    static let bands: [ClosedRange<Float>] = [5...30, 30...55, 55...85]
-    static let bandNames = ["baixa", "média", "alta"]
+    ///
+    /// A faixa "rente" é separada da "baixa" de propósito: quando eram uma só, uma foto a 28° marcava o
+    /// ângulo como feito e o disparo automático nunca fotografava a lateral do objeto de frente.
+    static let bands: [ClosedRange<Float>] = [5...18, 18...38, 38...60, 60...85]
+    static let bandNames = ["rente", "baixa", "média", "alta"]
+    /// Faixas que contam para a cobertura completa. A rente é um extra: nem todo lugar deixa abaixar tanto.
+    static let requiredBands = 1..<4
     static let sectors = 24
 
     private(set) var filled: [[Bool]] = Array(repeating: Array(repeating: false, count: sectors), count: bands.count)
@@ -165,6 +166,7 @@ nonisolated struct MatCoverage: Sendable {
     /// Uma volta conta como completa com ~90% dos setores (permite pequenas falhas de rastreamento).
     func isBandComplete(_ band: Int) -> Bool { filledCount(band: band) >= Self.sectors - 2 }
     var completedBands: Int { Self.bands.indices.filter(isBandComplete).count }
+    var isComplete: Bool { Self.requiredBands.allSatisfy(isBandComplete) }
     var totalFilled: Int { filled.joined().filter { $0 }.count }
 }
 

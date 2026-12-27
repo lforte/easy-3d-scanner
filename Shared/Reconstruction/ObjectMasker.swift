@@ -11,17 +11,31 @@ import CoreVideo
 nonisolated enum ObjectMasker {
 
     /// Gera uma máscara (OneComponent8, 255 = objeto) do mesmo tamanho da imagem.
-    static func mask(for pixelBuffer: CVPixelBuffer) -> CVPixelBuffer? {
+    /// - Parameter selection: objeto escolhido pelo usuário. Sem ele (ou se não for achado nesta foto), entram
+    ///   todos os objetos do primeiro plano.
+    static func mask(for pixelBuffer: CVPixelBuffer, selection: ObjectSelection? = nil) -> CVPixelBuffer? {
         let request = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
         do {
             try handler.perform([request])
             guard let result = request.results?.first, !result.allInstances.isEmpty else { return nil }
-            let scaled = try result.generateScaledMaskForImage(forInstances: result.allInstances, from: handler)
+            var instances = result.allInstances
+            if let selection, let match = InstanceMap(result.instanceMask)?.bestMatch(for: selection),
+               instances.contains(match.label) {
+                instances = [match.label]
+            }
+            let scaled = try result.generateScaledMaskForImage(forInstances: instances, from: handler)
             return toByteMask(scaled)
         } catch {
             return nil
         }
+    }
+
+    /// Objetos do primeiro plano num quadro da câmera (mapa pequeno, rápido o bastante para a tela ao vivo).
+    static func instances(in pixelBuffer: CVPixelBuffer) -> InstanceMap? {
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        try? VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:]).perform([request])
+        return request.results?.first.flatMap { InstanceMap($0.instanceMask) }
     }
 
     /// Converte a máscara Float32 do Vision em 8 bits (formato esperado pelo PhotogrammetrySample).

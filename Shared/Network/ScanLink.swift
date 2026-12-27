@@ -22,8 +22,10 @@ nonisolated enum ScanLink {
         let tcp = NWProtocolTCP.Options()
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 10
+        tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         params.includePeerToPeer = true // permite Wi‑Fi ponto a ponto (AWDL), como o AirDrop
+        params.prohibitedInterfaceTypes = [.cellular] // o envio nunca gasta dados móveis
         return params
     }
 }
@@ -52,6 +54,28 @@ nonisolated struct LinkHello: Codable, Sendable {
     var deviceName: String
     var protocolVersion = ScanLink.protocolVersion
     var canProcess: Bool
+    /// Rede do Mac (só o Mac preenche; Studios antigos não mandam).
+    var network: LinkNetworkInfo?
+}
+
+/// Como o Mac está ligado à rede. O iOS e o macOS não deixam um app escolher a faixa do Wi‑Fi: o Mac informa
+/// a sua e o iPhone avisa quando ela é lenta.
+nonisolated struct LinkNetworkInfo: Codable, Sendable, Equatable {
+    /// 2.4, 5 ou 6 (GHz); `nil` se o Mac estiver sem Wi‑Fi.
+    var wifiGHz: Double?
+    /// A conexão com o iPhone chega ao Mac pelo cabo de rede (o iPhone continua no Wi‑Fi).
+    var usesCable = false
+
+    var title: String {
+        if usesCable { return "Mac no cabo de rede" }
+        guard let wifiGHz else { return "Wi‑Fi" }
+        return wifiGHz == 2.4 ? "Wi‑Fi de 2,4 GHz" : "Wi‑Fi de \(Int(wifiGHz)) GHz"
+    }
+
+    /// A faixa de 2,4 GHz costuma ser várias vezes mais lenta que a de 5 GHz.
+    var isSlow: Bool { !usesCable && wifiGHz == 2.4 }
+
+    static let slowAdvice = "O Mac está no Wi‑Fi de 2,4 GHz. Conecte o Mac e o iPhone à rede de 5 GHz do roteador para enviar mais rápido."
 }
 
 /// O `jobID` é o identificador único do projeto no iPhone: o mesmo trabalho tem o mesmo ID
@@ -206,6 +230,13 @@ nonisolated final class LinkConnection: @unchecked Sendable {
         if case .service(let name, _, _, _) = connection.endpoint { return name }
         return "\(connection.endpoint)"
     }
+
+    /// Wi‑Fi direto entre os dois aparelhos (sem passar pelo roteador), como no AirDrop.
+    var isPeerToPeer: Bool {
+        connection.currentPath?.availableInterfaces.first.map { $0.name.hasPrefix("awdl") || $0.name.hasPrefix("llw") } ?? false
+    }
+
+    var usesCable: Bool { connection.currentPath?.usesInterfaceType(.wiredEthernet) ?? false }
 
     /// Inicia a conexão e aguarda ficar pronta.
     func start() async throws {

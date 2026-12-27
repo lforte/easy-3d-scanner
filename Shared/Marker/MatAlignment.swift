@@ -159,6 +159,18 @@ nonisolated struct MatAlignment: Codable, Sendable, Equatable {
     }
 }
 
+/// De onde vem o tamanho do modelo.
+nonisolated enum ScaleSource {
+    /// Texto para o editor. Com fotos comuns, sem tapete e sem sensor de profundidade, o tamanho é só um palpite.
+    static func note(model: URL, mode: ScanMode, images: [URL]) -> String {
+        if let alignment = MatAlignment.load(forModel: model), alignment.removesFloor ?? true { return "Escala real, medida pelo tapete." }
+        if mode == .lidar { return "Escala real, medida pelo LiDAR." }
+        if mode == .trueDepth { return "Escala real, medida pelo TrueDepth." }
+        if images.prefix(3).contains(where: { CaptureFrameIO.depthData(from: $0) != nil }) { return "Escala medida pela profundidade das fotos." }
+        return "Tamanho estimado: use \"Definir escala\" para informar uma medida real."
+    }
+}
+
 nonisolated extension ScanMesh {
     /// Leva o modelo para o referencial do tapete (escala real, Y para cima) e remove o tapete/piso.
     func aligned(by alignment: MatAlignment) -> ScanMesh {

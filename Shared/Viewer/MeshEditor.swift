@@ -12,7 +12,7 @@ final class MeshEditor {
     /// Partes selecionadas (índices em `components`).
     private(set) var selectedParts: Set<Int> = []
     /// Quando ligado, tocar/clicar no modelo seleciona a parte tocada.
-    var isSelecting = false
+    var isSelecting = false { didSet { if isSelecting { isMeasuring = false } } }
     /// Altura do corte da base, em milímetros (a partir do ponto mais baixo).
     var floorCutMM: Double = 0
     private(set) var canUndo = false
@@ -40,7 +40,7 @@ final class MeshEditor {
     /// Pasta onde a versão editada é salva (`nil` = não salva).
     @ObservationIgnored let saveFolder: URL?
 
-    @ObservationIgnored private var history: [(mesh: ScanMesh, version: Int)] = []
+    @ObservationIgnored private var history: [(mesh: ScanMesh, version: Int, scaleNote: String?)] = []
     @ObservationIgnored private var currentVersion = 0
     @ObservationIgnored private var savedVersion = 0
     @ObservationIgnored private var nextVersion = 1
@@ -120,6 +120,165 @@ final class MeshEditor {
     func clearSelection() {
         selectedParts = []
         refreshGeometry()
+    }
+
+    // MARK: Escala por dois pontos
+
+    /// Medidas que o app sabe marcar sozinho no modelo.
+    enum AutoMeasure: String, CaseIterable, Identifiable {
+        case longest, height, width, depth
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .longest: return "Maior medida"
+            case .height: return "Altura"
+            case .width: return "Largura"
+            case .depth: return "Profundidade"
+            }
+        }
+    }
+
+    /// Quando ligado, tocar/clicar marca os dois pontos da medida.
+    var isMeasuring = false {
+        didSet {
+            guard isMeasuring != oldValue else { return }
+            if isMeasuring { isSelecting = false }
+            setMeasure([])
+        }
+    }
+    /// Pontos marcados (coordenadas da malha).
+    private(set) var measurePoints: [SIMD3<Float>] = []
+    /// Distância entre os dois pontos no modelo, em metros.
+    var measuredLength: Float? {
+        measurePoints.count == 2 ? simd_distance(measurePoints[0], measurePoints[1]) : nil
+    }
+
+    /// Ponto tocado no modelo. O terceiro toque começa uma medida nova.
+    func addMeasurePoint(_ p: SIMD3<Float>) {
+        guard isMeasuring else { return }
+        setMeasure(measurePoints.count >= 2 ? [p] : measurePoints + [p])
+    }
+
+    /// Marca os dois pontos sozinho.
+    func measureAutomatically(_ kind: AutoMeasure) {
+        isMeasuring = true
+        setMeasure(Self.extremes(of: mesh, kind: kind))
+    }
+
+    /// Os dois pontos extremos do modelo para cada medida. Altura, largura e profundidade são tomadas entre
+    /// os planos extremos (como num paquímetro), e não na diagonal entre dois vértices.
+    nonisolated static func extremes(of mesh: ScanMesh, kind: AutoMeasure) -> [SIMD3<Float>] {
+        guard let first = mesh.positions.first else { return [] }
+        let axis: Int
+        switch kind {
+        case .longest:
+            // Do ponto mais longe de um qualquer ao mais longe dele, algumas vezes: chega ao maior par
+            func farthest(_ p: SIMD3<Float>) -> SIMD3<Float> {
+                mesh.positions.max { simd_distance_squared($0, p) < simd_distance_squared($1, p) } ?? p
+            }
+            var best = (first, farthest(first))
+            for start in [first, mesh.bounds.min, mesh.bounds.max, SIMD3(mesh.bounds.min.x, mesh.bounds.max.y, mesh.bounds.min.z)] {
+                var a = farthest(start), b = farthest(a)
+                for _ in 0..<3 { a = farthest(b); b = farthest(a) }
+                if simd_distance(a, b) > simd_distance(best.0, best.1) { best = (a, b) }
+            }
+            return [best.0, best.1]
+        case .height: axis = 1
+        case .width: axis = 0
+        case .depth: axis = 2
+        }
+        let low = mesh.positions.min { $0[axis] < $1[axis] } ?? first
+        var high = low
+        high[axis] = mesh.bounds.max[axis]
+        return [low, high]
+    }
+
+    /// Ajusta o tamanho do modelo inteiro para que a distância entre os pontos seja a medida real.
+    func setRealLength(_ meters: Float) {
+        guard let measured = measuredLength, measured > 1e-6, meters > 0 else { return }
+        var scaled = mesh
+        scaled.apply(transform: simd_float4x4(diagonal: SIMD4(SIMD3(repeating: meters / measured), 1)))
+        isMeasuring = false
+        commit(scaled)
+        scaleNote = "Escala definida por você."
+    }
+
+    /// De onde vem o tamanho do modelo, para o usuário saber se precisa medir.
+    var scaleNote: String?
+
+    @ObservationIgnored private var measureNode: SCNNode?
+
+    private func setMeasure(_ points: [SIMD3<Float>]) {
+        measurePoints = points
+        measureNode?.removeFromParentNode()
+        measureNode = nil
+        guard !points.isEmpty else { return }
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.diffuse.contents = CGColor(red: 0.1, green: 0.85, blue: 0.4, alpha: 1)
+        material.readsFromDepthBuffer = false
+        let root = SCNNode()
+        for p in points {
+            let dot = SCNNode(geometry: SCNSphere(radius: CGFloat(radius) * 0.02))
+            dot.geometry?.materials = [material]
+            dot.simdPosition = p
+            dot.renderingOrder = 900
+            root.addChildNode(dot)
+        }
+        if points.count == 2, let length = measuredLength, length > 0 {
+            let line = SCNNode(geometry: SCNCylinder(radius: CGFloat(radius) * 0.006, height: CGFloat(length)))
+            line.geometry?.materials = [material]
+            line.simdPosition = (points[0] + points[1]) / 2
+            line.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(points[1] - points[0]))
+            line.renderingOrder = 900
+            root.addChildNode(line)
+        }
+        modelNode.addChildNode(root)
+        measureNode = root
+    }
+
+    // MARK: Impressão 3D
+
+    private(set) var isSolidifying = false
+    /// Resultado do último fechamento, ou o motivo de não ter dado certo.
+    private(set) var solidMessage: String?
+    /// A malha atual é um sólido fechado? `nil` = ainda não verificado.
+    private(set) var isWatertight: Bool?
+
+    /// Fecha os buracos do modelo para a impressão 3D.
+    func solidify() async {
+        guard !isSolidifying else { return }
+        endCutSession()
+        isMeasuring = false
+        isSolidifying = true
+        solidMessage = nil
+        defer { isSolidifying = false }
+        let source = mesh, version = currentVersion
+        do {
+            let result = try await Task.detached(priority: .userInitiated) { try MeshSolidifier.solidify(source) }.value
+            guard version == currentVersion else { return } // o modelo mudou enquanto isso
+            commit(result.mesh, recenterCamera: false)
+            isWatertight = true
+            solidMessage = result.rebuilt
+                ? "Superfície refeita e fechada. A textura virou cor por vértice."
+                : result.filledHoles == 0 ? "O modelo já era fechado." : (result.filledHoles == 1 ? "1 abertura fechada" : "\(result.filledHoles) aberturas fechadas") + ", com a textura original mantida."
+        } catch {
+            solidMessage = error.localizedDescription
+        }
+    }
+
+    @ObservationIgnored private var checkTask: Task<Void, Never>?
+
+    /// Verifica, fora da thread principal, se a malha está fechada.
+    private func updateWatertight() {
+        checkTask?.cancel()
+        isWatertight = nil
+        let source = mesh, version = currentVersion
+        checkTask = Task { [weak self] in
+            let closed = await Task.detached(priority: .utility) { MeshSolidifier.check(source).isWatertight }.value
+            guard let self, !Task.isCancelled, version == self.currentVersion else { return }
+            self.isWatertight = closed
+        }
     }
 
     // MARK: Edições
@@ -210,7 +369,7 @@ final class MeshEditor {
         cutPreviewing = false
         setCutPlane(nil)
         if !cutInHistory {
-            history.append((base, currentVersion))
+            history.append((base, currentVersion, scaleNote))
             cutInHistory = true
             canUndo = true
             currentVersion = nextVersion
@@ -231,6 +390,7 @@ final class MeshEditor {
         guard let previous = history.popLast() else { return }
         mesh = previous.mesh
         currentVersion = previous.version
+        scaleNote = previous.scaleNote
         canUndo = !history.isEmpty
         afterEdit()
     }
@@ -238,7 +398,7 @@ final class MeshEditor {
     private func commit(_ new: ScanMesh, recenterCamera: Bool = true) {
         guard !new.positions.isEmpty else { return }
         endCutSession()
-        history.append((mesh, currentVersion))
+        history.append((mesh, currentVersion, scaleNote))
         canUndo = true
         mesh = new
         currentVersion = nextVersion
@@ -277,6 +437,7 @@ final class MeshEditor {
         while currentVersion != savedVersion, let previous = history.popLast() {
             mesh = previous.mesh
             currentVersion = previous.version
+            scaleNote = previous.scaleNote
         }
         canUndo = !history.isEmpty
         afterEdit()
@@ -386,6 +547,9 @@ final class MeshEditor {
     // MARK: Internos
 
     private func recomputeParts() {
+        solidMessage = nil
+        if isMeasuring || !measurePoints.isEmpty { setMeasure([]) }
+        updateWatertight()
         components = canSelectParts ? mesh.connectedComponents() : []
         partCount = components.count
         partOfTriangle = [Int32](repeating: 0, count: mesh.triangles.count)
